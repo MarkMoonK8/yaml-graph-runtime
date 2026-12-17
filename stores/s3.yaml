@@ -1,0 +1,5 @@
+# S3: one object per key, so concurrent runs never overwrite each other. For Lambda.
+# The bucket comes from the environment; add a lifecycle rule on the prefix to delete old objects.
+type: s3
+bucket: ${env.STORE_BUCKET}
+prefix: ygr/

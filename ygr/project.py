@@ -2,11 +2,11 @@
 
 Layout (every location is configurable in ygr.yaml; these are the defaults)::
 
-    ygr.yaml                  index: models, prompts, and where declarations live
+    ygr.yaml                  index: models, prompts, the default store, and where declarations live
     mcp/<name>.yaml           one MCP server per file
     tools/*.py                shared tool functions (every public function is a tool)
     notify/<name>.yaml        one notification channel per file
-    stores/<name>.yaml        one store per file (checkpointer / long-term store; optional)
+    stores/<name>.yaml        one store per file (file, s3, dynamodb...); ygr.yaml 'store' picks the default
     judges/<name>.yaml        one judge per file: output schema, instructions, pass condition, cooldown
     graphs/<name>/graph.yaml  one graph per folder, with its own files (or graphs/<name>.yaml)
 
@@ -244,6 +244,7 @@ class Project:
     stores: dict[str, dict]
     judges: dict[str, Judge]
     graphs: dict[str, Graph] = field(default_factory=dict)
+    default_store: str | None = None   # ygr.yaml 'store': used by graphs that need one and name none
 
     def model_config(self, alias: str) -> dict:
         if alias not in self.models:
@@ -462,6 +463,12 @@ def load_project(root: str | Path) -> Project:
                    functions=_functions(root, loc["tools"]),
                    notify=_declarations(root, loc["notify"], "notify"),
                    stores=_declarations(root, loc["stores"], "store"), judges=judges)
+    if cfg.get("store") is not None:
+        default = render(cfg["store"], {})
+        if default not in proj.stores:
+            raise DefinitionError(f"ygr.yaml: store '{default}' is not a declared store "
+                                  f"(declared: {', '.join(proj.stores) or 'none'})")
+        proj.default_store = default
 
     raw = {}
     for name, file, base in _graph_files(root, loc["graphs"]):
@@ -693,9 +700,11 @@ def _pick_store(proj: Project, named: Any, needed: str | None, where: str, role:
     if named is not None and named not in proj.stores:
         raise DefinitionError(f"{where}: {role} '{named}' is not a declared store")
     if needed and named is None:
+        if proj.default_store:
+            return proj.default_store
         if len(proj.stores) != 1:
-            raise DefinitionError(f"{where}: it uses {needed}, so it needs '{role}: <store>' "
-                                  f"(declared stores: {', '.join(proj.stores) or 'none'})")
+            raise DefinitionError(f"{where}: it uses {needed}, so it needs '{role}: <store>' here or "
+                                  f"'store: <store>' in ygr.yaml (declared stores: {', '.join(proj.stores) or 'none'})")
         return next(iter(proj.stores))
     return named
 

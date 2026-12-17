@@ -15,10 +15,14 @@ models:
   # gpt:        {provider: openai, id: gpt-5-mini, api_key: "${env.OPENAI_API_KEY}"}
   # local:      {provider: openai, id: llama3.3, base_url: "http://localhost:11434/v1"}   # Ollama and other compatible servers
 
+# Where state is kept (cooldowns, caches, checkpoints): one of the files in stores/.
+# file on your machine; on Lambda set YGR_STORE=s3 (and STORE_BUCKET).
+store: ${env.YGR_STORE|file}
+
 # Declaration files: one file = one declaration, name = file name
 mcp:    mcp/*.yaml                 # MCP servers
 tools:  tools/*.py                 # shared tool functions (every public function is a tool)
 notify: notify/*.yaml              # notification channels
-stores: stores/*.yaml              # stores (checkpoints, long-term memory, cooldowns)
+stores: stores/*.yaml              # storage options (file, s3, ...); 'store' above picks one
 judges: judges/*.yaml              # judges (output schema, pass condition, cooldown, message)
 graphs: graphs/*                   # graph folders (graph.yaml + rule files)

@@ -76,6 +76,22 @@ def node_edit(project, node, **changes):
     edit_yaml(project / G, lambda d: d["nodes"][node].update(changes))
 
 
+def test_default_store_is_picked_in_ygr_yaml(project, monkeypatch):
+    (project / "stores" / "remote.yaml").write_text("type: memory\n")
+    with pytest.raises(DefinitionError, match="'store: <store>' in ygr.yaml"):    # two stores, no choice
+        load_project(project)
+    edit_yaml(project / "ygr.yaml", lambda d: d.update(store="${env.T_STORE|local}"))
+    assert load_project(project).graphs["watch"].store == "local"                # the default
+    monkeypatch.setenv("T_STORE", "remote")
+    p = load_project(project)
+    assert p.default_store == "remote" and p.graphs["watch"].store == "remote"  # chosen by environment
+    edit_yaml(project / G, lambda d: d.update(store="local"))
+    assert load_project(project).graphs["watch"].store == "local"                # a graph can still name one
+    monkeypatch.setenv("T_STORE", "nope")
+    with pytest.raises(DefinitionError, match="store 'nope' is not a declared store"):
+        load_project(project)
+
+
 def test_project_loads(project):
     p = load_project(project)
     assert set(p.graphs) == {"watch"} and set(p.mcp) == {"db"} and set(p.judges) == {"verdict"}

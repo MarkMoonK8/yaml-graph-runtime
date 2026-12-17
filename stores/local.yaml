@@ -1,9 +1,0 @@
-# Store for checkpoints (thread state and history) and long-term memory (cooldowns etc.).
-# If it is the only store, graphs use it for whatever needs one without naming it.
-type: file                         # memory | file | s3 | dynamodb | "file.py:Class"
-path: .ygr/store.json
-
-# On Lambda the disk does not survive, so for example:
-#   type: s3
-#   bucket: ${env.STORE_BUCKET}
-#   prefix: ygr/

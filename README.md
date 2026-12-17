@@ -124,6 +124,11 @@ Each run has a **thread id**. Everything the run does is saved under it, step by
 - **fix the data** by hand and continue: `ygr update`
 
 Where it is saved is up to you: memory, a local file, S3, DynamoDB, or your own class.
+Describe each option in `stores/`, and pick one in `ygr.yaml`:
+
+```yaml
+store: ${env.YGR_STORE|file}     # stores/file.yaml on your machine, YGR_STORE=s3 on Lambda
+```
 
 ## More things a step can do
 
@@ -160,7 +165,7 @@ ygr.yaml          LLM names, and where everything else lives
 graphs/<name>/    one folder per graph: graph.yaml, its rules, tools, mock script and tests
 mcp/              MCP servers (one file each)
 notify/           message channels (one file each)
-stores/           where runs are saved (one file each)
+stores/           storage options, one file each (file, s3, ...); ygr.yaml picks one
 tools/  judges/   optional, shared by several graphs
 ygr/              the engine (no business logic)
 ```
@@ -195,7 +200,7 @@ if run.status == "interrupted":
     run = rt.resume("announce", run.thread_id, {"approved": True})
 ```
 
-On Lambda, set the handler to `ygr.aws_lambda.handler` and save runs to S3 or DynamoDB:
+On Lambda, set the handler to `ygr.aws_lambda.handler` and `YGR_STORE=s3` (the disk does not survive):
 
 ```json
 {"graph": "rain-alert", "input": {"city": "London"}}

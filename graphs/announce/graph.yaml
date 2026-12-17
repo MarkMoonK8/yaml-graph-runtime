@@ -10,7 +10,7 @@
 #   ygr approve announce <thread> --mock graphs/announce/mock.yaml          → published
 #   ygr history announce <thread>                                 → every checkpoint
 #
-# The thread is checkpointed at the review step (stores/local.yaml), so the answer can come
+# The thread is checkpointed at the review step (stores/file.yaml), so the answer can come
 # from another process, minutes or days later.
 
 recursion_limit: 10                # at most a few rounds of redrafting

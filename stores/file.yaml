@@ -1,0 +1,3 @@
+# JSON file on local disk. For running on your own machine; the disk does not survive on Lambda.
+type: file
+path: .ygr/store.json

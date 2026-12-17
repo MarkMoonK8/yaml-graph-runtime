@@ -1,0 +1,10 @@
+# Scripted model answers for announce: agent node -> turns in order. Tools still run for real.
+# ygr run announce --mock graphs/announce/mock.yaml
+announce:
+  draft:
+  - - text:
+        title: Office closed this Friday
+        body: Hi all, the office will be closed this Friday for building maintenance. Please plan to work remotely, and reach out to your manager if you need on-site access. Thanks for your understanding!
+  - - text:
+        title: Office closed Friday
+        body: The office is closed this Friday, 9:00–18:00, for maintenance. Please work remotely.

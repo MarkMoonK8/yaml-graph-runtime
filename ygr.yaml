@@ -1,0 +1,24 @@
+# Index: models and where the declaration files live.
+# Connection details and secrets are injected with ${env.X}.
+
+models:
+  fast:                            # graphs that run often
+    provider: bedrock              # bedrock | anthropic | openai | mock | "module:Class"
+    id: ${env.YGR_MODEL_FAST}
+    region: ${env.AWS_REGION|us-east-1}
+  smart:                           # graphs where judgement matters
+    provider: bedrock
+    id: ${env.YGR_MODEL_SMART}
+    region: ${env.AWS_REGION|us-east-1}
+  # Other providers
+  # claude-api: {provider: anthropic, id: claude-haiku-5-5, api_key: "${env.ANTHROPIC_API_KEY}"}
+  # gpt:        {provider: openai, id: gpt-5-mini, api_key: "${env.OPENAI_API_KEY}"}
+  # local:      {provider: openai, id: llama3.3, base_url: "http://localhost:11434/v1"}   # Ollama and other compatible servers
+
+# Declaration files: one file = one declaration, name = file name
+mcp:    mcp/*.yaml                 # MCP servers
+tools:  tools/*.py                 # shared tool functions (every public function is a tool)
+notify: notify/*.yaml              # notification channels
+stores: stores/*.yaml              # stores (checkpoints, long-term memory, cooldowns)
+judges: judges/*.yaml              # judges (output schema, pass condition, cooldown, message)
+graphs: graphs/*                   # graph folders (graph.yaml + rule files)

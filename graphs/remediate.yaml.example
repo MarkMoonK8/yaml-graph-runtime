@@ -1,0 +1,52 @@
+# Example graph. The .example extension keeps it from loading.
+# To use it, copy it to .yaml and replace the models, tools and channels with real ones:
+#   cp graphs/remediate.yaml.example graphs/remediate.yaml
+#
+# A loop where a supervisor picks the next step (goto), and a person approves before any fix (interrupt).
+#
+#   START → supervisor ─(goto)─┬→ investigate ─┐
+#              ↑               ├→ fix ─────────┤   pauses before fix (interrupt_before)
+#              │               └→ END          │
+#              └───────────────────────────────┘
+#
+# Run:  ygr run remediate --input issue="error rate is up"
+#       ygr resume remediate <thread>                 (approve running fix)
+#       ygr history remediate <thread>                (checkpoints)
+#       ygr replay remediate <thread> <checkpoint>    (continue from that point)
+
+recursion_limit: 20
+interrupt_before: [fix]            # fixes run only after a person has looked
+
+state:
+  issue: replace
+  notes: append                    # investigation and fix notes accumulate
+  next: replace                    # the node the supervisor picked
+
+nodes:
+  supervisor:
+    type: agent
+    model: smart
+    rules: ["Read the notes so far and pick the next step: investigate, fix or END."]
+    input: "Issue: ${issue}\nNotes: ${notes}"
+    output:
+      schema: {type: object, required: [next, reason], properties: {next: {enum: [investigate, fix, END]}, reason: {type: string}}}
+    update: {next: "${result.output.next}"}
+
+  investigate:
+    type: agent
+    model: fast
+    tools: [clickhouse.run_query]
+    input: "Issue: ${issue}. Find the cause."
+    update: {notes: "investigated: ${result.text}"}
+
+  fix:
+    type: graph                    # the fix procedure is its own graph (subgraph)
+    graph: apply-fix
+    input: {issue: "${issue}"}
+    update: {notes: "fixed: ${result.summary}"}
+
+edges:
+  - [START, supervisor]
+  - {from: supervisor, goto: next, allowed: [investigate, fix]}
+  - [investigate, supervisor]
+  - [fix, supervisor]

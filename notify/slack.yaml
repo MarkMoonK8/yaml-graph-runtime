@@ -1,0 +1,3 @@
+# Slack (chat.postMessage)
+token: ${env.SLACK_BOT_TOKEN}
+channel: ${env.SLACK_CHANNEL}

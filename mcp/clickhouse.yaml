@@ -1,0 +1,15 @@
+# ClickHouse MCP server (the official mcp-clickhouse)
+# Nodes allow its tools as "<file name>.<tool>", e.g. clickhouse.run_query.
+# stdio: started for the run and stopped after; no server to keep running (pip install mcp-clickhouse)
+command: mcp-clickhouse
+env:
+  CLICKHOUSE_HOST: ${env.CH_HOST}
+  CLICKHOUSE_USER: ${env.CH_USER}
+  CLICKHOUSE_PASSWORD: ${env.CH_PASSWORD}
+  CLICKHOUSE_SECURE: "true"
+  CLICKHOUSE_ALLOW_WRITE_ACCESS: "false"     # readonly=1: SELECT only
+  CLICKHOUSE_MCP_QUERY_TIMEOUT: "30"
+  CLICKHOUSE_MCP_MAX_RESULT_BYTES: "200000"  # cut large results to save tokens
+  FASTMCP_SHOW_SERVER_BANNER: "false"        # no start-up banner
+  FASTMCP_CHECK_FOR_UPDATES: "off"           # no PyPI update check on start-up
+allow: [run_query, list_tables]  # the only tools exposed

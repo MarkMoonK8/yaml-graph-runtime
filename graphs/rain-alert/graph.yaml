@@ -1,0 +1,53 @@
+# Rain alert — "Will it rain tomorrow? If so, remind me to take an umbrella."
+#
+#   START → fetch → write → decide ──(rain)──→ remind → END
+#                                └─(no rain)─────────→ END
+#
+#   fetch    a tool node: calls the weather API directly (no LLM)
+#   write    the LLM reads the forecast and answers in a fixed shape
+#   decide   a rule, not the LLM, decides whether to bother anyone
+#   remind   sends the reminder
+#
+# Try it without an LLM account (the weather lookup is real, the model is scripted):
+#   ygr run rain-alert --mock graphs/rain-alert/mock.yaml
+# With a real model:
+#   ygr run rain-alert --input city=London
+schedule: cron(0 21 * * ? *)          # every evening at 21:00 UTC. Informational only: nothing reads it yet (no server mode)
+
+state:
+  city: {default: Seoul}
+
+nodes:
+  fetch:
+    type: tool
+    tool: weather.py:forecast      # a plain Python function in this folder
+    args: {city: "${city}"}
+    retry: 2
+
+  write:
+    type: agent
+    model: fast
+    rules: [rules.md]
+    input: |
+      Forecast for ${city} tomorrow:
+      ${fetch}
+    output: judge.yaml             # answer in the shape defined there
+
+  decide:
+    type: judge
+    of: write
+
+  remind:
+    type: notify
+    of: decide
+    to: [log]                      # swap for slack
+
+edges:
+  - [START, fetch]
+  - [fetch, write]
+  - [write, decide]
+  - from: decide
+    route:
+      - {when: {path: decide.passed, eq: true}, to: remind}
+      - {to: END}
+  - [remind, END]

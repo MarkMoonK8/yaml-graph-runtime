@@ -1,0 +1,64 @@
+# Announcement with human review — "AI writes, a person approves, then it goes out."
+#
+#   START → draft → review ──(approved)──→ publish → END
+#             ↑        │
+#             └────────┘ (rejected: redraft using the reviewer's note)
+#
+# Try it without an LLM account (the model is scripted):
+#   ygr run announce --mock graphs/announce/mock.yaml                       → interrupted at review; prints the thread id
+#   ygr reject  announce <thread> --note "Shorter, and mention the time" --mock graphs/announce/mock.yaml
+#   ygr approve announce <thread> --mock graphs/announce/mock.yaml          → published
+#   ygr history announce <thread>                                 → every checkpoint
+#
+# The thread is checkpointed at the review step (stores/local.yaml), so the answer can come
+# from another process, minutes or days later.
+
+recursion_limit: 10                # at most a few rounds of redrafting
+
+state:
+  topic: {default: The office will be closed on Friday for maintenance.}
+  drafts: append                   # every draft, kept for the record
+
+nodes:
+  draft:                           # 1. the LLM writes (or rewrites) the announcement
+    type: agent
+    model: fast
+    rules:
+      - You write short, friendly team announcements.
+      - If the reviewer left a note, follow it exactly.
+    input: |
+      Topic: ${topic}
+      Reviewer's note on the previous draft (empty for the first draft): ${review.note}
+    output:
+      schema:
+        type: object
+        required: [title, body]
+        properties:
+          title: {type: string}
+          body: {type: string}
+    update:
+      drafts: ${result.output}
+
+  review:                          # 2. pause until a person approves or rejects
+    type: approve
+    ask: |
+      Publish this announcement?
+
+      ${draft.output.title}
+      ${draft.output.body}
+    notify: [log]                  # where the review request goes (swap for slack)
+
+  publish:                         # 3. send the approved text
+    type: notify
+    to:
+      - to: log
+        text: "📣 ${draft.output.title}\n\n${draft.output.body}"
+
+edges:
+  - [START, draft]
+  - [draft, review]
+  - from: review
+    route:
+      - {when: {path: review.approved, eq: true}, to: publish}
+      - {to: draft}                # rejected → redraft
+  - [publish, END]

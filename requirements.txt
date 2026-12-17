@@ -1,0 +1,3 @@
+# What this project's definition files use. Engine dependencies are in pyproject.toml.
+-e .[aws,mcp]
+mcp-clickhouse>=0.10           # stdio server for mcp/clickhouse.yaml

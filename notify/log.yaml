@@ -1,0 +1,2 @@
+# Writes to the log: stdout locally, CloudWatch on Lambda
+prefix: ALERT

@@ -48,6 +48,7 @@ def flaky(config, state):
 
 def fail_once(config, state):
     if bump("once") == 1:
+        time.sleep(1)              # the step next to it has finished and is saved by now
         raise RuntimeError("boom")
     return "recovered"
 

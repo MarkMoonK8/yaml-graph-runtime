@@ -193,7 +193,7 @@ Each run has a **thread id**. Everything the run does is saved under it, step by
 (a **checkpoint** after every step). With the thread id you can:
 
 - **continue** a paused run
-- **retry** a failed run; only the failed steps run again
+- **retry** a failed run; steps that had finished do not run again
 - **chat**: run again with the same thread id and the history is still there
 - **look back** at every step: `ygr history`
 - **go back in time**: rerun from any earlier step: `ygr replay`

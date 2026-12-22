@@ -1,5 +1,5 @@
-"""Every LangGraph concept the engine implements, on small graphs of function nodes."""
-import json
+"""LangGraph features reached from YAML, on small graphs of skill nodes."""
+import re
 import time
 
 import pytest
@@ -9,9 +9,8 @@ from ygr import Runtime, YgrError, load_project
 from ygr.errors import DefinitionError
 
 FUNCS = '''
-import json, time
+import time
 from pathlib import Path
-from ygr import Command
 
 HERE = Path(__file__).parent
 
@@ -21,42 +20,47 @@ def bump(name):
     f.write_text(str(n))
     return n
 
-def slow_a(state):
+def slow_a(config, state):
     time.sleep(0.4); return 1
 
-def slow_b(state):
+def slow_b(config, state):
     time.sleep(0.4); return 2
 
-def total(state):
+def total(config, state):
     return state["a"] + state["b"]
 
-def one(state):
+def one(config, state):
     return 1
 
-def square(state):
+def square(config, state):
     return state["n"] * state["n"]
 
-def decide(state):
-    return Command(result="looping", update={"next": "inc" if state["count"] < 3 else "END"})
+def decide(config, state):
+    return "inc" if state["count"] < 3 else "END"
 
-def count_a(state):
+def count_a(config, state):
     return bump("a")
 
-def flaky(state):
+def flaky(config, state):
     if bump("flaky") < 3:
         raise RuntimeError("transient")
     return "ok"
 
-def fail_once(state):
+def fail_once(config, state):
     if bump("once") == 1:
         raise RuntimeError("boom")
     return "recovered"
 
-def counted(state):
+def counted(config, state):
     return bump("cached")
 
-def echo(state):
+def echo(config, state):
     return state.get("topic")
+
+def work(config, state):
+    if state["n"] == 2 and bump("two") == 1:
+        raise RuntimeError("boom")
+    return state["n"] * 10 + 0 * bump(f"n{state['n']}")
 '''
 
 
@@ -65,11 +69,13 @@ def proj(tmp_path):
     d = tmp_path / "proj"
     (d / "graphs").mkdir(parents=True)
     (d / "stores").mkdir()
-    (d / "notify").mkdir()
     (d / "ygr.yaml").write_text("models:\n  fast: {provider: mock, script: mock.yaml}\n")
     (d / "stores" / "local.yaml").write_text("type: file\npath: .ygr/store.json\n")
-    (d / "notify" / "log.yaml").write_text("type: log\n")
-    (d / "graphs" / "f.py").write_text(FUNCS)          # beside the graph files: refs are relative to them
+    for name in re.findall(r"def (\w+)\(config, state\)", FUNCS):          # one skill per function
+        skill = d / "skills" / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(f"---\nrun: f.py:{name}\n---\n")
+        (skill / "f.py").write_text(FUNCS)
     return d
 
 
@@ -81,15 +87,16 @@ def mock(proj, data):
     (proj / "mock.yaml").write_text(yaml.safe_dump(data, allow_unicode=True))
 
 
-def fn(call, **kw):
-    return {"type": "function", "call": f"f.py:{call}", **kw}
+def fn(skill, *names, **kw):
+    """A node that runs a skill, given these fields of the state."""
+    return {"skill": skill, "input": {n: "${%s}" % n for n in names}, **kw}
 
 
 # ---------------------------------------------------------------- parallel, joins, reducers
 def test_parallel_branches_join_and_reduce(proj):
     graph(proj, "g", {
         "state": {"log": "append"},
-        "nodes": {"a": fn("slow_a", update={"log": "a"}), "b": fn("slow_b", update={"log": "b"}), "c": fn("total")},
+        "nodes": {"a": fn("slow_a", update={"log": "a"}), "b": fn("slow_b", update={"log": "b"}), "c": fn("total", "a", "b")},
         "edges": [["START", ["a", "b"]], [["a", "b"], "c"], ["c", "END"]]})
     t = time.time()
     run = Runtime(proj).invoke("g")
@@ -110,26 +117,17 @@ def test_join_waits_for_the_longer_branch(proj):
 def test_send_maps_items_in_parallel(proj):
     graph(proj, "g", {
         "state": {"items": {"default": [1, 2, 3]}, "sum": "add"},
-        "nodes": {"sq": fn("square", update={"sum": "${result}"})},
+        "nodes": {"sq": fn("square", "n", update={"sum": "${result}"})},
         "edges": [{"from": "START", "each": "items", "as": "n", "to": "sq"}, ["sq", "END"]]})
     run = Runtime(proj).invoke("g")
     assert run.state["sq"] == [1, 4, 9] and run.state["sum"] == 14 and run.path == ["sq"] * 3
 
 
-def test_custom_reducer(proj):
-    (proj / "graphs" / "r.py").write_text("def longest(cur, new):\n    return new if len(new) > len(cur or '') else cur\n")
-    graph(proj, "g", {
-        "state": {"best": {"reducer": "r.py:longest"}, "words": {"default": ["aa", "a", "aaaa", "aaa"]}},
-        "nodes": {"w": fn("one", update={"best": "${word}"})},
-        "edges": [{"from": "START", "each": "words", "as": "word", "to": "w"}, ["w", "END"]]})
-    assert Runtime(proj).invoke("g").state["best"] == "aaaa"
-
-
 # ---------------------------------------------------------------- routing
-def test_goto_loop_and_command_update(proj):
+def test_goto_loop(proj):
     graph(proj, "g", {
         "state": {"count": "add", "next": "replace"},
-        "nodes": {"inc": fn("one", update={"count": 1}), "decide": fn("decide")},
+        "nodes": {"inc": fn("one", update={"count": 1}), "decide": fn("decide", "count", update={"next": "${result}"})},
         "edges": [["START", "decide"], {"from": "decide", "goto": "next", "allowed": ["inc"]}, ["inc", "decide"]]})
     run = Runtime(proj).invoke("g")
     assert run.status == "completed" and run.state["count"] == 3 and run.path.count("inc") == 3
@@ -220,7 +218,18 @@ def test_failed_task_is_retried_alone_on_resume(proj):
     assert run.status == "failed" and "[b] RuntimeError: boom" in run.error
     run = rt.resume("g", run.thread_id)
     assert run.status == "completed" and run.state["b"] == "recovered"
-    assert (proj / "graphs" / "calls-a.txt").read_text() == "1"         # a kept its write; not re-run
+    assert (proj / "skills" / "count_a" / "calls-a.txt").read_text() == "1"         # a kept its write; not re-run
+
+
+def test_failed_item_is_retried_alone_after_a_restart(proj):
+    """The same with ``each`` tasks and a persistent checkpointer: a new process resumes the thread."""
+    graph(proj, "g", {"checkpointer": "local", "state": {"items": {"default": [1, 2, 3]}, "log": "append"},
+                      "nodes": {"w": fn("work", "n", update={"log": "${n}"})},
+                      "edges": [{"from": "START", "each": "items", "as": "n", "to": "w"}, ["w", "END"]]})
+    run = Runtime(proj).invoke("g", thread_id="t")
+    assert run.status == "failed" and Runtime(proj).get_state("g", "t").error == "[w] RuntimeError: boom"
+    run = Runtime(proj).resume("g", "t")
+    assert run.status == "completed" and run.state["w"] == [10, 20, 30] and run.state["log"] == [1, 2, 3]
 
 
 def test_retry_policy(proj):
@@ -230,7 +239,7 @@ def test_retry_policy(proj):
 
 
 def test_cache(proj):
-    graph(proj, "g", {"state": {"topic": "replace"}, "nodes": {"f": fn("counted", cache="1h")}})
+    graph(proj, "g", {"state": {"topic": "replace"}, "nodes": {"f": fn("counted", "topic", cache="1h")}})
     rt = Runtime(proj)
     assert rt.invoke("g", {"topic": "x"}).state["f"] == 1
     assert Runtime(proj).invoke("g", {"topic": "x"}).state["f"] == 1   # same input: cached
@@ -249,7 +258,7 @@ def test_thread_keeps_state_across_invocations(proj):
 
 def test_history_replay_and_update_state(proj):
     graph(proj, "g", {"state": {"topic": {"default": "x"}},
-                      "nodes": {"ask": {"type": "interrupt", "ask": "?"}, "show": fn("echo")},
+                      "nodes": {"ask": {"type": "interrupt", "ask": "?"}, "show": fn("echo", "topic")},
                       "edges": [["START", "ask"], ["ask", "show"], ["show", "END"]]})
     rt = Runtime(proj)
     run = rt.invoke("g", thread_id="t")
@@ -282,13 +291,13 @@ def test_update_state_as_node(proj):
 # ---------------------------------------------------------------- subgraphs
 def test_subgraph_with_interrupt(proj):
     graph(proj, "child", {"state": {"topic": "replace"},
-                          "nodes": {"confirm": {"type": "approve", "ask": "go with ${topic}?"}, "say": fn("echo")}})
+                          "nodes": {"confirm": {"type": "approve", "ask": "go with ${topic}?"}, "say": fn("echo", "topic")}})
     graph(proj, "parent", {"state": {"topic": {"default": "plan"}},
                            "nodes": {"sub": {"type": "graph", "graph": "child", "input": {"topic": "${topic}!"}},
                                      "after": fn("one")}})
     rt = Runtime(proj)
     run = rt.invoke("parent")
-    assert run.status == "interrupted" and run.interrupts[0].value["interrupts"][0]["value"] == "go with plan!?"
+    assert run.status == "interrupted" and run.interrupts[0].value == "go with plan!?"
     run = rt.resume("parent", run.thread_id, {"approved": True, "note": None})
     assert run.status == "completed" and run.state["sub"]["say"] == "plan!" and run.path == ["sub", "after"]
 
@@ -363,11 +372,12 @@ def test_stream_modes(proj):
      "unknown node 'zz'"),
     ({"state": {"a": "replace"}, "nodes": {"a": fn("one")}}, "both a node and a state channel"),
     ({"state": {"x": "nope"}, "nodes": {"a": fn("one")}}, "reducer must be one of"),
+    ({"state": {"x": "r.py:longest"}, "nodes": {"a": fn("one")}}, "reducer must be one of"),
     ({"nodes": {"a": fn("one")}, "edges": [{"from": "START", "each": "x", "as": "a", "to": "a"}, ["a", "END"]]},
      "clashes"),
     ({"nodes": {"a": fn("one")}, "edges": [["START", "a"], {"from": "a", "to": "END", "when": {"path": "x"}}]},
-     "conditions go in 'route'"),
-    ({"vars": {"x": 1}, "nodes": {"a": fn("one")}}, "'vars' is now 'state'"),
+     "a condition on data goes in 'route'"),
+    ({"vars": {"x": 1}, "nodes": {"a": fn("one")}}, "unknown key.*vars"),
 ])
 def test_definition_errors(proj, spec, error):
     graph(proj, "bad", spec)

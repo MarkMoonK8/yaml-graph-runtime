@@ -209,3 +209,36 @@ def test_non_streaming_provider_delivers_text_once():
     chunks = []
     Plain({}, CTX).complete("s", [], [], on_text=chunks.append)
     assert chunks == ["whole"]
+
+
+# ---------------------------------------------------------------- prompt cache
+def test_anthropic_prompt_cache(monkeypatch):
+    from ygr.llm import anthropic
+    sent = capture(monkeypatch, anthropic, {"content": [], "usage": {
+        "input_tokens": 5, "output_tokens": 3, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 7}})
+    r = llm.create({"provider": "anthropic", "id": "c", "api_key": "k", "prompt_cache": "5m"}, CTX).complete("sys", HISTORY, [])
+    assert sent["body"]["system"] == [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral", "ttl": "5m"}}]
+    assert r.usage == Usage(5, 3, 100, 7) and (r.usage + r.usage).cache_read_tokens == 200
+
+
+@pytest.mark.parametrize("cache", [None, "1h"])
+def test_bedrock_prompt_cache(monkeypatch, cache):
+    from ygr.llm import bedrock
+    sent = {}
+
+    class FakeClient:
+        def converse(self, **req):
+            sent.update(req)
+            return {"output": {"message": {"content": [{"text": "x"}]}}, "stopReason": "end_turn",
+                    "usage": {"inputTokens": 1, "outputTokens": 2, "cacheReadInputTokens": 30, "cacheWriteInputTokens": 4}}
+
+    monkeypatch.setattr(bedrock.BedrockLLM, "__init__", lambda self, c, ctx: (
+        LLM.__init__(self, c, ctx), setattr(self, "model_id", "m"), setattr(self, "client", FakeClient()))[0])
+    r = llm.create({"provider": "bedrock", "id": "m", "prompt_cache": cache}, CTX).complete("sys", HISTORY, [])
+    assert sent["system"] == [{"text": "sys"}] + ([{"cachePoint": {"type": "default", "ttl": "1h"}}] if cache else [])
+    assert r.usage == Usage(1, 2, 30, 4)
+
+
+def test_prompt_cache_must_be_a_known_period():
+    with pytest.raises(LLMError, match="5m or 1h"):
+        llm.create({"provider": "anthropic", "id": "c", "api_key": "k", "prompt_cache": "2h"}, CTX)

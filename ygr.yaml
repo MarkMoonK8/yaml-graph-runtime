@@ -1,28 +1,29 @@
 # Index: models and where the declaration files live.
 # Connection details and secrets are injected with ${env.X}.
 
-models:
+models:                            # a node that names no model uses the first one
   fast:                            # graphs that run often
     provider: bedrock              # bedrock | anthropic | openai | mock | "module:Class"
     id: ${env.YGR_MODEL_FAST}
     region: ${env.AWS_REGION|us-east-1}
+    max_tokens: 16000              # includes the model's thinking; 4096 (default) cuts off long answers
   smart:                           # graphs where judgement matters
     provider: bedrock
     id: ${env.YGR_MODEL_SMART}
     region: ${env.AWS_REGION|us-east-1}
+    max_tokens: 16000              # includes the model's thinking; 4096 (default) cuts off long answers
+  # prompt_cache: 1h             # on a model: keep the rules in the provider's cache, for graphs that run at least hourly
   # Other providers
   # claude-api: {provider: anthropic, id: claude-haiku-5-5, api_key: "${env.ANTHROPIC_API_KEY}"}
   # gpt:        {provider: openai, id: gpt-5-mini, api_key: "${env.OPENAI_API_KEY}"}
   # local:      {provider: openai, id: llama3.3, base_url: "http://localhost:11434/v1"}   # Ollama and other compatible servers
 
-# Where state is kept (cooldowns, caches, checkpoints): one of the files in stores/.
+# Where state is kept (what 'once' edges have done, caches, checkpoints): one of the files in stores/.
 # file on your machine; on Lambda set YGR_STORE=s3 (and STORE_BUCKET).
 store: ${env.YGR_STORE|file}
 
 # Declaration files: one file = one declaration, name = file name
 mcp:    mcp/*.yaml                 # MCP servers
-tools:  tools/*.py                 # shared tool functions (every public function is a tool)
-notify: notify/*.yaml              # notification channels
+skills: skills/*                   # skill folders: what a graph can do, such as weather and slack
 stores: stores/*.yaml              # storage options (file, s3, ...); 'store' above picks one
-judges: judges/*.yaml              # judges (output schema, pass condition, cooldown, message)
-graphs: graphs/*                   # graph folders (graph.yaml + rule files)
+graphs: graphs/*                   # graph folders (graph.yaml + rules.md)

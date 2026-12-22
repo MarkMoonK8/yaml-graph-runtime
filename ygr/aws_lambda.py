@@ -44,8 +44,11 @@ def handler(event, context=None):
     else:
         run = rt.invoke(graph, event.get("input"), thread_id=thread, checkpoint_id=event.get("checkpoint_id"),
                         dry_run=bool(event.get("dry_run")))
+    rt.forget(graph, run.thread_id)
     summary = {"graph": run.graph, "thread_id": run.thread_id, "status": run.status, "checkpoint": run.checkpoint_id,
                "next": run.next, "interrupts": [i.__dict__ for i in run.interrupts], "error": run.error,
                "usage": run.usage.to_dict()}
     print(json.dumps(summary, ensure_ascii=False, default=str))
+    if run.status == "failed":                       # so Lambda counts an error, and retries a scheduled run
+        raise RuntimeError(run.error)
     return summary

@@ -7,7 +7,7 @@ a reference to your own implementation works too:
     "package.module:Name"     importable module
     "path/to/file.py:Name"    file inside the project (cannot leave the project root)
 
-Registries: ``ygr.llm.PROVIDERS``, ``ygr.notify.CHANNELS``, ``ygr.stores.TYPES``.
+Registries: ``ygr.llm.PROVIDERS``, ``ygr.stores.TYPES``.
 """
 from __future__ import annotations
 

@@ -1,5 +1,5 @@
-# S3: one object per key, so concurrent runs never overwrite each other. For Lambda.
-# The bucket comes from the environment; add a lifecycle rule on the prefix to delete old objects.
+# S3: one small file per graph (once/<graph>.json, cache/<graph>.json), updated in place. For Lambda.
+# The bucket comes from the environment.
 type: s3
 bucket: ${env.STORE_BUCKET}
-prefix: ygr/
+prefix: ${env.STORE_PREFIX|ygr/}

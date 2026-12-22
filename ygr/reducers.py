@@ -10,7 +10,6 @@ channel says ``replace``.
     merge      shallow dict merge
     add        numeric sum
     messages   chat history: append, but a message whose ``id`` already exists replaces it
-    file.py:fn custom ``fn(current, update) -> new``
 """
 from __future__ import annotations
 
@@ -54,8 +53,3 @@ def messages(current: Any, update: Any) -> list:
 BUILTIN: dict[str, Callable[[Any, Any], Any]] = {
     "replace": replace, "append": append, "merge": merge, "add": add, "messages": messages,
 }
-
-
-def resolve(name: str, load: Callable[[str], Callable]) -> Callable[[Any, Any], Any]:
-    """The reducer function for a channel; ``load`` imports ``file.py:fn`` references."""
-    return BUILTIN.get(name) or load(name)

@@ -35,6 +35,8 @@ DEFAULT_PROMPTS = {
                       "Do not add prose or code fences."),
     "step_limit": ("You have reached the tool-call limit. Do not call more tools; "
                    "produce your final answer now from what you have."),
+    "correction": ("Your answer could not be used: {problem}\nAnswer again with the same content as one valid "
+                   "JSON object that conforms to the JSON Schema."),
 }
 
 
@@ -54,6 +56,7 @@ class AgentResult:
     usage: Usage
     turns: int
     trace: list[ToolTrace] = field(default_factory=list)
+    output: Any = None             # the parsed answer, when the node has an output schema
 
 
 class MemoryTool(Tool):
@@ -107,7 +110,9 @@ def build_system_prompt(node: AgentNode, prompts: dict | None = None) -> str:
 
 def run_agent(node: AgentNode, llm: LLM, tools: Toolset, user_input: str, prompts: dict | None = None, *,
               history: list[dict] | None = None, memory: tuple[Store, str] | None = None,
-              on_text: Callable[[str], None] | None = None) -> AgentResult:
+              on_text: Callable[[str], None] | None = None,
+              parse: Callable[[str], Any] | None = None) -> AgentResult:
+    """``parse`` turns the final answer into the node's output; an answer it rejects is asked for once more."""
     p = {**DEFAULT_PROMPTS, **(prompts or {})}
     system = build_system_prompt(node, prompts)
     if memory is not None:
@@ -129,7 +134,15 @@ def run_agent(node: AgentNode, llm: LLM, tools: Toolset, user_input: str, prompt
         if not calls:
             if resp.stop is StopReason.MAX_TOKENS:
                 raise AgentError(f"[{node.id}] final answer was cut off by max_tokens; raise it in the model config")
-            return AgentResult(resp.message.text, usage, step, trace)
+            if parse is None:
+                return AgentResult(resp.message.text, usage, step, trace)
+            try:
+                return AgentResult(resp.message.text, usage, step, trace, parse(resp.message.text))
+            except AgentError as e:
+                log.warning("  %s: %s; asking again", node.id, str(e)[:200])
+                messages.append(Message("user", [Text(p["correction"].replace("{problem}", str(e)))]))
+            resp = llm.complete(system, messages, specs, on_text=on_text)
+            return AgentResult(resp.message.text, usage + resp.usage, step + 1, trace, parse(resp.message.text))
 
         results: list = []
         for call in calls:

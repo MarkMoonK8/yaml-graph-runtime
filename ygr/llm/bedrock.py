@@ -1,7 +1,7 @@
 """AWS Bedrock (Converse API). Works with any Bedrock model that supports tool use.
 
 Config: ``id`` (model id or inference profile ARN, required), ``region``, ``profile``,
-``max_tokens``, ``temperature``. Authentication is IAM; no API key.
+``max_tokens``, ``temperature``, ``prompt_cache`` (5m | 1h). Authentication is IAM; no API key.
 """
 from __future__ import annotations
 
@@ -59,7 +59,8 @@ class BedrockLLM(LLM):
             inference["temperature"] = float(self.config["temperature"])
         req: dict[str, Any] = {
             "modelId": self.model_id,
-            "system": [{"text": system}],
+            "system": [{"text": system}] + ([{"cachePoint": {"type": "default", "ttl": self.prompt_cache}}]
+                                            if self.prompt_cache else []),
             "messages": [{"role": m.role, "content": self._content(m)} for m in messages],
             "inferenceConfig": inference,
         }
@@ -125,5 +126,6 @@ class BedrockLLM(LLM):
         return Response(
             message=Message("assistant", blocks, native=raw, provider=self.provider),
             stop=_STOP.get(stop or "", StopReason.END),
-            usage=Usage(u.get("inputTokens", 0), u.get("outputTokens", 0)),
+            usage=Usage(u.get("inputTokens", 0), u.get("outputTokens", 0),
+                        u.get("cacheReadInputTokens", 0), u.get("cacheWriteInputTokens", 0)),
         )

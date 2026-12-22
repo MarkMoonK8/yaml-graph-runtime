@@ -10,7 +10,7 @@
     rt.get_state("my-graph", thread_id); rt.get_history(...); rt.update_state(...)
 
 The runtime owns what is shared across invocations (MCP server handles, stores) and wires
-definitions to implementations; the executor (ygr.graph) runs the supersteps.
+definitions to implementations; ygr.graph runs them on LangGraph.
 """
 from __future__ import annotations
 
@@ -18,12 +18,10 @@ import json
 import logging
 import queue
 import threading
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
 from . import llm as llm_registry
-from . import notify as notify_registry
 from . import stores as store_registry
 from .errors import DefinitionError
 from .expr import render
@@ -31,19 +29,11 @@ from .llm import LLM, LLMContext
 from .mcp_client import McpServer
 from .project import AgentNode, Graph, Project, ToolRef, load_project
 from .stores import Store
-from .tools import FunctionTool, McpTool, Tool, Toolset, load_function
+from .tools import McpTool, Tool, Toolset
 
 log = logging.getLogger("ygr")
 
 STREAM_MODES = ("values", "updates", "messages", "debug")
-
-
-@dataclass
-class Delivery:
-    channel: str
-    ok: bool
-    result: Any = None
-    error: str | None = None
 
 
 class Runtime:
@@ -61,20 +51,22 @@ class Runtime:
         return Executor(self, g, model=model, mock=mock, emit=emit, dry_run=dry_run, checkpointer=self.checkpointer(g))
 
     def checkpointer(self, g: Graph):
-        """The graph's checkpointer: its declared store, or (without one) memory kept for the life
-        of this Runtime, like LangGraph's MemorySaver."""
-        from .checkpoint import Checkpointer
-        key = g.checkpointer or f"memory:{g.name}"
+        """The graph's LangGraph checkpointer: over its declared store, or (without one) memory kept
+        for the life of this Runtime."""
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        from .checkpoint import StoreSaver
+        store = self.store(g.checkpointer)
         with self._lock:
-            if key not in self._checkpointers:
-                store = None
-                if g.checkpointer:
-                    if g.checkpointer not in self._stores:
-                        self._stores[g.checkpointer] = store_registry.create(
-                            g.checkpointer, render(self.project.stores[g.checkpointer], {}), self.project.root)
-                    store = self._stores[g.checkpointer]
-                self._checkpointers[key] = Checkpointer(store, g.ttl)
-            return self._checkpointers[key]
+            if g.name not in self._checkpointers:
+                self._checkpointers[g.name] = StoreSaver(store, g.name, g.ttl) if store else InMemorySaver()
+            return self._checkpointers[g.name]
+
+    def forget(self, graph: str, thread_id: str) -> None:
+        """Drop a finished thread that only lives in memory (a warm Lambda would pile them up)."""
+        g = self.graph(graph)
+        if not g.checkpointer:
+            self.checkpointer(g).delete_thread(thread_id)
 
     def invoke(self, graph: str, input: dict | None = None, *, thread_id: str | None = None,
                checkpoint_id: str | None = None, dry_run: bool = False, model: str | None = None,
@@ -84,7 +76,7 @@ class Runtime:
         input          initial values for state channels (through their reducers)
         thread_id      continue this thread (its state is kept); a new one is made if omitted
         checkpoint_id  with no input: replay the thread from that checkpoint (a fork)
-        dry_run        tools run for real; notifications are not sent and cooldowns not recorded
+        dry_run        skills are told so (one that sends does not send), and 'once' is not recorded
         model          override the model alias of every agent node
         mock           path to a mock script; replaces the model entirely
         on_event       callback receiving every event (see ``stream``)
@@ -176,9 +168,7 @@ class Runtime:
             return self._mcp[name]
 
     def tool(self, ref: ToolRef) -> Tool:
-        if ref.kind == "mcp":
-            return McpTool(self._server(ref.server), ref.tool)
-        return FunctionTool(ref.name, load_function(self.project.root, ref.ref))
+        return McpTool(self._server(ref.server), ref.tool)
 
     def toolset(self, node: AgentNode) -> Toolset:
         return Toolset([self.tool(r) for r in node.tools])
@@ -191,22 +181,9 @@ class Runtime:
         return llm_registry.create(config, LLMContext(base_dir=self.project.root, graph=graph.name, node=node.id,
                                                               visit=visit))
 
-    def function(self, ref: str):
-        return load_function(self.project.root, ref)
-
-    def send(self, channel: str, text: str, dry_run: bool = False) -> Delivery:
-        """Send ``text`` to a declared channel. Failures are returned, not raised."""
-        if dry_run:
-            log.info("  notify %s skipped (dry-run)", channel)
-            return Delivery(channel, True, {"skipped": "dry-run", "text": text})
-        try:
-            notifier = notify_registry.create(channel, render(self.project.notify[channel], {}), self.project.root)
-            result = Delivery(channel, True, notifier.send(text))
-            log.info("  notify %s sent", channel)
-        except Exception as e:  # network errors etc.; keep other channels going
-            result = Delivery(channel, False, error=f"{type(e).__name__}: {e}")
-            log.error("  notify %s failed: %s", channel, result.error)
-        return result
+    def skill(self, name: str, input: Any, dry_run: bool = False):
+        """Run a skill's code with ``input``."""
+        return self.project.skills[name].execute(input, self.project.root, dry_run)
 
 
 def as_text(value: Any) -> str:

@@ -1,4 +1,4 @@
-"""Agent, tool, judge and notify nodes working together, on the test project's watch graph."""
+"""Tool, agent and skill nodes, and the edges between them, on the test project's watch graph."""
 import json
 
 from ygr import Runtime, load_project
@@ -7,8 +7,8 @@ from ygr.cli import main
 
 from conftest import edit_yaml
 
-ALERT = {"alert": True, "items": [{"id": "x-1"}], "text": "x-1 jumped to 171"}
-QUIET = {"alert": False, "items": [], "text": ""}
+ALERT = {"reason": "171 vs 10", "next": ["log"], "about": ["x-1"], "text": "x-1 jumped to 171"}
+QUIET = {"reason": "normal", "next": [], "about": [], "text": ""}
 
 G = "watch"
 DB = "db__query"
@@ -18,10 +18,12 @@ def gfile(project):
     return project / "graphs" / G / "graph.yaml"
 
 
-def test_system_prompt_has_rules_output_instructions_and_schema(project):
+def test_system_prompt_has_rules_skills_and_conditions(project):
     s = build_system_prompt(load_project(project).graphs[G].nodes["analyze"])
     assert "You watch event counts" in s and "Be brief." in s
-    assert "Report anything unusual." in s and '"items"' in s and "JSON Schema" in s
+    assert "Only what is urgent." in s                                    # skills: [style]
+    assert "`log`: counts look unusual" in s and "One line of plain text." in s   # the edge, and the skill it leads to
+    assert '"next"' in s and "JSON Schema" in s
 
 
 def test_prompts_can_be_overridden(project):
@@ -30,45 +32,75 @@ def test_prompts_can_be_overridden(project):
     assert "JSON ONLY." in build_system_prompt(p.graphs[G].nodes["analyze"], p.prompts)
 
 
-def test_parallel_tools_then_judge_notify_and_cooldown(project, script):
-    m = script([{"text": ALERT}])
-    run = Runtime(project).invoke(G, mock=m)
-    assert run.status == "completed"
-    assert sorted(run.path[:2]) == ["load", "recent"] and run.path[2:] == ["analyze", "check", "send"]
-    assert run.state["recent"]["rows"][0] == ["x-1", 171] and "x-1" in run.state["analyze"]["input"]
-    assert run.state["check"]["keys"] == ["x-1"] and run.state["send"]["ok"]
-    assert run.state["send"]["channels"][0]["result"] == {"ok": True}
-    again = Runtime(project).invoke(G, mock=m)                           # fresh runtime, same store file
-    assert again.path[-1] == "check" and again.state["check"]["reason"].startswith("cooldown")
-
-
-def test_not_passed_goes_to_end(project, script):
-    run = Runtime(project).invoke(G, mock=script([{"text": QUIET}]))
-    assert run.status == "completed" and run.path[-1] == "check" and "send" not in run.state
-
-
-def test_failed_delivery_fails_and_does_not_start_cooldown(project, script):
-    (project / "boom.py").write_text("def send(config, text):\n    raise RuntimeError('down')\n")
-    (project / "notify" / "pager.yaml").write_text("type: boom.py:send\n")
-    edit_yaml(gfile(project), lambda d: d["nodes"]["send"].update(to=["pager"]))
-    m = script([{"text": ALERT}])
-    run = Runtime(project).invoke(G, mock=m)
-    assert run.status == "failed" and "delivery failed: pager" in run.error
-    assert Runtime(project).invoke(G, mock=m).state["check"]["passed"]       # not suppressed
-
-
-def test_notify_text_template(project, script):
-    edit_yaml(gfile(project), lambda d: d["nodes"]["send"].update(
-        to=[{"to": "log", "text": "[${thread.id}] ${analyze.output.text} / ${window}"}]))
-    run = Runtime(project).invoke(G, mock=script([{"text": ALERT}]), dry_run=True, thread_id="t1")
-    assert run.state["send"]["channels"][0]["result"]["text"] == "[t1] x-1 jumped to 171 / 10"
-
-
-def test_dry_run_records_no_cooldown(project, script):
-    run = Runtime(project).invoke(G, mock=script([{"text": ALERT}]), dry_run=True)
-    assert run.state["send"]["channels"][0]["result"]["skipped"] == "dry-run"
+def _write_store(project):
     f = project / ".ygr" / "store.json"
-    assert not f.exists() or not any(k.startswith("cooldown/") for k in json.loads(f.read_text()))
+    return [k for k in json.loads(f.read_text()) if k.startswith("once/")] if f.exists() else []
+
+
+def test_the_model_picks_the_edge_and_the_skill_gets_its_text(project, script):
+    m = script([{"text": ALERT}])
+    run = Runtime(project).invoke(G, mock=m)
+    assert run.status == "completed", run.error
+    assert sorted(run.path[:2]) == ["load", "recent"] and run.path[2:] == ["analyze", "log"]
+    assert run.state["recent"]["rows"][0] == ["x-1", 171] and "x-1" in run.state["analyze"]["input"]
+    assert run.state["log"] == {"ok": True, "text": "x-1 jumped to 171"}
+
+
+def test_once_holds_back_the_same_thing_only(project, script):
+    m = script([{"text": ALERT}])
+    assert Runtime(project).invoke(G, mock=m).path[-1] == "log"
+    again = Runtime(project).invoke(G, mock=m)                           # fresh runtime, same store file
+    assert again.status == "completed" and again.path[-1] == "analyze"
+    m = script([{"text": {**ALERT, "about": ["x-1", "x-2"]}}])
+    assert Runtime(project).invoke(G, mock=m).path[-1] == "log"          # x-2 is new
+    m = script([{"text": {**ALERT, "about": []}}])
+    assert Runtime(project).invoke(G, mock=m).path[-1] == "log"          # nothing named: never held back
+
+
+def test_once_counts_again_after_the_period(project, script):
+    edit_yaml(gfile(project), lambda d: d["edges"][2].update(once="0s"))
+    m = script([{"text": ALERT}])
+    assert [Runtime(project).invoke(G, mock=m).path[-1] for _ in range(2)] == ["log", "log"]
+
+
+def test_no_condition_holds_ends_the_run(project, script):
+    run = Runtime(project).invoke(G, mock=script([{"text": QUIET}]))
+    assert run.status == "completed" and run.path[-1] == "analyze" and "log" not in run.state
+
+
+def test_failed_skill_fails_the_run_and_does_not_count(project, script):
+    code = project / "skills" / "log" / "send.py"
+    good = code.read_text()
+    code.write_text("def send(config, text):\n    raise RuntimeError('down')\n")
+    m = script([{"text": ALERT}])
+    run = Runtime(project).invoke(G, mock=m)
+    assert run.status == "failed" and "[log] RuntimeError: down" in run.error
+    assert not _write_store(project) and good
+
+
+def test_skill_input_and_dry_run(project, script):
+    edit_yaml(gfile(project), lambda d: d["nodes"]["log"].update(input="[${thread.id}] ${analyze.text} / ${window}"))
+    run = Runtime(project).invoke(G, mock=script([{"text": ALERT}]), dry_run=True, thread_id="t1")
+    assert run.state["log"] == {"skipped": "dry-run", "text": "[t1] x-1 jumped to 171 / 10"}
+    assert not _write_store(project)
+
+
+def test_once_works_on_any_edge(project):
+    (project / "graphs" / "tick.yaml").write_text(
+        "nodes:\n  load: {tool: db.query, args: {sql: SELECT load}}\n  log: {skill: log}\n"
+        "edges:\n  - {from: load, to: log, once: 1h}\n")
+    assert [Runtime(project).invoke("tick").path for _ in range(2)] == [["load", "log"], ["load"]]
+
+
+def test_two_conditions_two_ways(project, script):
+    def two(d):
+        d["nodes"]["fix"] = {"type": "skill", "skill": "log", "input": "fix"}
+        d["edges"] += [{"from": "analyze", "to": "fix", "when": "it can be fixed"}, ["fix", "END"]]
+    edit_yaml(gfile(project), two)
+    run = Runtime(project).invoke(G, mock=script([{"text": {**ALERT, "next": ["log", "fix"]}}]))
+    assert sorted(run.path[-2:]) == ["fix", "log"]
+    run = Runtime(project).invoke(G, mock=script([{"text": {**ALERT, "next": ["fix"]}}]))
+    assert run.path[-1] == "fix" and "log" not in run.state
 
 
 def test_model_drills_down_with_its_tool(project, script):
@@ -82,8 +114,13 @@ def test_tool_outside_node_is_refused_and_model_is_told(project, script):
     assert run.status == "completed" and "not permitted" in run.state["analyze"]["tools"][0]["error"]
 
 
+def test_a_broken_answer_is_asked_for_once_more(project, script):
+    run = Runtime(project).invoke(G, mock=script([{"text": '{"reason": "says "hi"", "next": ['}, {"text": ALERT}]))
+    assert run.status == "completed" and run.path[-1] == "log" and run.state["analyze"]["turns"] == 2
+
+
 def test_schema_mismatch_fails_the_run(project, script):
-    run = Runtime(project).invoke(G, mock=script([{"text": {"alert": "yes"}}]))
+    run = Runtime(project).invoke(G, mock=script([{"text": {"next": "yes"}}] * 2))
     assert run.status == "failed" and "[analyze]" in run.error and "schema" in run.error
 
 
@@ -105,7 +142,7 @@ def test_cli(project, script, capsys):
     m = script([{"text": ALERT}])
     assert main(["run", G, "-C", str(project), "--mock", m, "--input", "window=5"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["status"] == "completed" and out["state"]["check"] == {"passed": True, "reason": "passed"}
+    assert out["status"] == "completed" and out["state"]["analyze"] == ALERT
     assert out["state"]["window"] == 5
     assert main(["draw", G, "-C", str(project)]) == 0
     assert "load -.->|join| analyze" in capsys.readouterr().out

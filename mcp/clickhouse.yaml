@@ -1,9 +1,11 @@
 # ClickHouse MCP server (the official mcp-clickhouse)
 # Nodes allow its tools as "<file name>.<tool>", e.g. clickhouse.run_query.
 # stdio: started for the run and stopped after; no server to keep running (pip install mcp-clickhouse)
-command: mcp-clickhouse
+command: python                    # the running interpreter, so it also works inside the Lambda package
+args: [-m, mcp_clickhouse.main]
 env:
   CLICKHOUSE_HOST: ${env.CH_HOST}
+  CLICKHOUSE_PORT: ${env.CH_PORT|8443}
   CLICKHOUSE_USER: ${env.CH_USER}
   CLICKHOUSE_PASSWORD: ${env.CH_PASSWORD}
   CLICKHOUSE_SECURE: "true"
@@ -13,3 +15,4 @@ env:
   FASTMCP_SHOW_SERVER_BANNER: "false"        # no start-up banner
   FASTMCP_CHECK_FOR_UPDATES: "off"           # no PyPI update check on start-up
 allow: [run_query, list_tables]  # the only tools exposed
+query: run_query.query            # lets a graph write 'clickhouse: SELECT ...'

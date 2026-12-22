@@ -1,10 +1,9 @@
-# Scripted model answers for rain-alert: agent node -> turns in order. Tools still run for real.
+# Scripted model answers for rain-alert: agent node -> turns in order. The weather lookup still runs for real.
 # ygr run rain-alert --mock graphs/rain-alert/mock.yaml
 rain-alert:
-  write:
+  judge:
   - text:
-      city: Seoul
-      date: '2026-12-18'
-      rain: true
-      chance: 80
-      summary: 'Take an umbrella: 80% chance of rain in Seoul tomorrow (about 6 mm).'
+      reason: The chance of rain is 80%, above 50%.
+      next: [remind]
+      about: [Seoul]
+      text: '☔ Take an umbrella: 80% chance of rain in Seoul tomorrow (about 6 mm).'

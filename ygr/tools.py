@@ -1,10 +1,6 @@
 """Tools the model can call.
 
-Two kinds, one interface (``Tool``):
-
-FunctionTool   a Python function. Its signature becomes the input schema and its docstring
-               the description, so definition files never describe a tool's inputs.
-McpTool        a tool on an MCP server, exposed to the model as ``<server>__<tool>``.
+They live on MCP servers and are exposed to the model as ``<server>__<tool>``.
 
 An agent node only ever sees a ``Toolset`` built from its own ``tools:`` list. Anything else the
 model asks for is refused at call time, regardless of what the prompt says.
@@ -13,14 +9,11 @@ from __future__ import annotations
 
 import json
 from abc import ABC, abstractmethod
-from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from .errors import DefinitionError, ToolError
+from .errors import ToolError
 from .llm import ToolSpec
 from .mcp_client import McpServer
-from .plugins import load_object
-from .schema import function_schema
 
 
 class Tool(ABC):
@@ -31,22 +24,6 @@ class Tool(ABC):
 
     @abstractmethod
     def call(self, args: dict) -> Any: ...
-
-
-class FunctionTool(Tool):
-    def __init__(self, name: str, fn: Callable):
-        self.name = name
-        self.fn = fn
-
-    def spec(self) -> ToolSpec:
-        description, schema = function_schema(self.fn)
-        return ToolSpec(self.name, description[:1000], schema)
-
-    def call(self, args: dict) -> Any:
-        try:
-            return self.fn(**args)
-        except TypeError as e:  # wrong or missing arguments from the model
-            raise ToolError(f"bad arguments for '{self.name}': {e}") from None
 
 
 class McpTool(Tool):
@@ -63,17 +40,6 @@ class McpTool(Tool):
 
     def call(self, args: dict) -> Any:
         return self.server.call(self.tool, args)
-
-
-def load_function(root: Path, ref: str) -> Callable:
-    """Load ``"path/to/file.py:func"`` relative to ``root`` (modules are loaded once per process)."""
-    try:
-        fn = load_object(ref, root)
-    except DefinitionError as e:
-        raise ToolError(str(e)) from None
-    if not callable(fn):
-        raise ToolError(f"'{ref}' is not callable")
-    return fn
 
 
 class Toolset:

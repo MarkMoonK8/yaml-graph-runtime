@@ -1,16 +1,13 @@
-"""One registry mechanism for providers, channels and state backends."""
+"""One registry mechanism for providers and state backends."""
 import pytest
 
 from ygr.errors import DefinitionError
-from ygr.notify import CHANNELS, Notifier
-from ygr.notify import create as create_channel
 from ygr.plugins import Registry, load_object
 from ygr.stores import TYPES, Store
 from ygr.stores import create as create_store
 
 
 def test_builtins_are_registered():
-    assert CHANNELS.names() == ["log", "slack"]
     assert TYPES.names() == ["dynamodb", "file", "memory", "s3"]
 
 
@@ -30,15 +27,6 @@ def test_registry_checks_base_class():
         reg.resolve("bad")
     with pytest.raises(DefinitionError, match="unknown thing 'nope'"):
         reg.resolve("nope")
-
-
-def test_custom_channel_class_and_function(tmp_path):
-    (tmp_path / "ch.py").write_text(
-        "from ygr.notify import Notifier\n"
-        "class Upper(Notifier):\n    def send(self, text):\n        return text.upper()\n"
-        "def plain(config, text):\n    return config['p'] + text\n")
-    assert create_channel("a", {"type": "ch.py:Upper"}, tmp_path).send("hi") == "HI"
-    assert create_channel("b", {"type": "ch.py:plain", "p": ">"}, tmp_path).send("hi") == ">hi"
 
 
 def test_custom_state_type(tmp_path):
@@ -61,30 +49,68 @@ def test_builtin_stores_expire(tmp_path, kind):
     assert store.get_one("k") == {"n": [1, "가"]} and store.get_one("z") is None
 
 
-def test_s3_store_one_object_per_key(monkeypatch, tmp_path):
+@pytest.fixture
+def s3(monkeypatch, tmp_path):
+    """An S3 store on a fake client that honours IfMatch / IfNoneMatch. Returns (store, files)."""
     import io
     import sys
+    import threading
     import types
 
-    objects = {}
+    from botocore.exceptions import ClientError
+
+    files, lock = {}, threading.Lock()
 
     class NoSuchKey(Exception): ...
 
     class Client:
         exceptions = types.SimpleNamespace(NoSuchKey=NoSuchKey)
 
-        def put_object(self, Bucket, Key, Body, **kw):
-            objects[(Bucket, Key)] = Body
-
         def get_object(self, Bucket, Key):
-            if (Bucket, Key) not in objects:
-                raise NoSuchKey()
-            return {"Body": io.BytesIO(objects[(Bucket, Key)].encode())}
+            with lock:
+                if Key not in files:
+                    raise NoSuchKey()
+                body, version = files[Key]
+            return {"Body": io.BytesIO(body), "ETag": version}
+
+        def put_object(self, Bucket, Key, Body, ContentType, IfMatch=None, IfNoneMatch=None):
+            with lock:
+                current = files.get(Key, (None, None))[1]
+                if IfMatch != current or (IfNoneMatch == "*") != (current is None):
+                    raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+                files[Key] = (Body, str(int(current or 0) + 1))
 
     monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=lambda *a, **k: Client()))
-    store = create_store("s", {"type": "s3", "bucket": "b"}, tmp_path)
-    store.put({"cooldown/job/errorCode:E1": 123.0}, 60)
-    assert list(objects) == [("b", "ygr/state/cooldown%2Fjob%2FerrorCode%3AE1")]
-    assert store.get(["cooldown/job/errorCode:E1", "other"]) == {"cooldown/job/errorCode:E1": 123.0}
+    return lambda: create_store("s", {"type": "s3", "bucket": "b", "prefix": "p/"}, tmp_path), files
+
+
+def test_s3_keeps_one_file_per_graph_and_drops_what_expired(s3):
+    make, files = s3
+    store = make()
+    store.put({"once/watch/judge/slack/seoul:1": 1.0}, -1)            # expired
+    store.put({"once/watch/judge/slack/a/b": 2.0, "once/other/x": 3.0, "cache/watch/n/d": ["가"]}, 60)
+    assert set(files) == {"p/once/watch.json", "p/once/other.json", "p/cache/watch.json"}
+    assert b"seoul:1" not in files["p/once/watch.json"][0]
+    store.put({"once/watch/judge/slack/a/b": 5.0}, 60)                    # updated in place
+    assert store.get(["once/watch/judge/slack/a/b", "once/watch/judge/slack/seoul:1", "cache/watch/n/d", "once/no/x"]) \
+        == {"once/watch/judge/slack/a/b": 5.0, "cache/watch/n/d": ["가"]}
+
+
+def test_s3_checkpoints_keep_their_own_files(s3):
+    make, files = s3
+    make().put({"lg/g/t": {}, "lg/g/t//c1": 1, "lg/g/t//c1/writes": 2}, 60)
+    assert set(files) == {"p/lg/g/t.json", "p/lg/g/t//c1.json", "p/lg/g/t//c1/writes.json"}
+
+
+def test_s3_runs_at_the_same_time_lose_nothing(s3):
+    from concurrent.futures import ThreadPoolExecutor
+    make, _ = s3
+    stores = [make() for _ in range(4)]                                   # four processes, two tasks each
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda i: stores[i % 4].put({f"once/g/{i}": i}, 60), range(24)))
+    assert len(stores[0].get([f"once/g/{i}" for i in range(24)])) == 24
+
+
+def test_s3_needs_a_bucket(tmp_path):
     with pytest.raises(DefinitionError, match="bucket"):
         create_store("s", {"type": "s3"}, tmp_path)

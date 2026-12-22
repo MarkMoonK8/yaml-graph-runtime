@@ -49,7 +49,7 @@ def _parser() -> argparse.ArgumentParser:
     r.add_argument("--input", action="append", default=[], metavar="K=V", help="initial value of a state channel")
     r.add_argument("--input-json", metavar="JSON", help="initial state as a JSON object")
     r.add_argument("--thread", help="continue this thread (default: a new one)")
-    r.add_argument("--dry-run", action="store_true", help="send no notifications, record no cooldowns")
+    r.add_argument("--dry-run", action="store_true", help="run, but send nothing")
     s = sub.add_parser("resume", parents=[common, running, thread], help="answer an interrupt / retry")
     s.add_argument("--value", metavar="JSON", help="the resume value (JSON; plain text is taken as a string)")
     for name in ("approve", "reject"):
@@ -86,8 +86,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         project = load_project(a.project)
         if a.cmd == "validate":
-            print(f"OK  graphs={list(project.graphs)}  tools={list(project.functions)}  mcp={list(project.mcp)}  "
-                  f"notify={list(project.notify)}  stores={list(project.stores)}  judges={list(project.judges)}  "
+            print(f"OK  graphs={list(project.graphs)}  mcp={list(project.mcp)}  "
+                  f"skills={list(project.skills)}  stores={list(project.stores)}  "
                   f"models={list(project.models)}")
             return 0
         if a.cmd == "list":
@@ -168,14 +168,9 @@ def _go(rt: Runtime, graph: str, call: dict, mode: str | None):
 
 
 def _brief(v):
-    """What a person wants to see per channel: a verdict, an answer, or delivery status."""
-    if isinstance(v, dict):
-        if "passed" in v and "reason" in v:
-            return {"passed": v["passed"], "reason": v["reason"]}
-        if "channels" in v and "ok" in v:
-            return {"ok": v["ok"], "channels": [d["channel"] for d in v["channels"]]}
-        if "output" in v and "turns" in v:
-            return v["output"] if v["output"] is not None else v.get("text")
+    """An agent's answer without its input and tool calls."""
+    if isinstance(v, dict) and "output" in v and "turns" in v:
+        return v["output"] if v["output"] is not None else v.get("text")
     return v
 
 

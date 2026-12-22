@@ -21,11 +21,7 @@ state:
 
 nodes:
   draft:                           # 1. the LLM writes (or rewrites) the announcement
-    type: agent
-    model: fast
-    rules:
-      - You write short, friendly team announcements.
-      - If the reviewer left a note, follow it exactly.
+    rules: rules.md
     input: |
       Topic: ${topic}
       Reviewer's note on the previous draft (empty for the first draft): ${review.note}
@@ -46,19 +42,15 @@ nodes:
 
       ${draft.output.title}
       ${draft.output.body}
-    notify: [log]                  # where the review request goes (swap for slack)
 
   publish:                         # 3. send the approved text
-    type: notify
-    to:
-      - to: log
-        text: "📣 ${draft.output.title}\n\n${draft.output.body}"
+    skill: log                     # swap for slack
+    input: "📣 ${draft.output.title}\n\n${draft.output.body}"
 
 edges:
-  - [START, draft]
+  - [START, draft]                 # written out, because the loop also leads to draft
   - [draft, review]
   - from: review
     route:
       - {when: {path: review.approved, eq: true}, to: publish}
       - {to: draft}                # rejected → redraft
-  - [publish, END]

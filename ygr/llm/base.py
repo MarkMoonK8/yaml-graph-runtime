@@ -84,16 +84,20 @@ class StopReason(str, Enum):
 class Usage:
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0     # input read from the prompt cache, not counted in input_tokens
+    cache_write_tokens: int = 0
 
     def __add__(self, other: "Usage") -> "Usage":
-        return Usage(self.input_tokens + other.input_tokens, self.output_tokens + other.output_tokens)
+        return Usage(self.input_tokens + other.input_tokens, self.output_tokens + other.output_tokens,
+                     self.cache_read_tokens + other.cache_read_tokens, self.cache_write_tokens + other.cache_write_tokens)
 
     @property
     def total(self) -> int:
-        return self.input_tokens + self.output_tokens
+        return self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_write_tokens
 
     def to_dict(self) -> dict:
-        return {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens}
+        return {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens,
+                "cache_read_tokens": self.cache_read_tokens, "cache_write_tokens": self.cache_write_tokens}
 
 
 @dataclass
@@ -120,6 +124,8 @@ class LLM(ABC):
     exponential backoff for ``RetryableLLMError``.
 
     Common config keys: ``max_tokens`` (4096), ``max_retries`` (3), ``timeout`` (300 s).
+    ``prompt_cache`` (5m | 1h; bedrock and anthropic): keep the system prompt (rules, tables, skills)
+    in the provider's cache for that long, renewed by every use. Worth it when a graph runs more often than that.
     """
 
     provider: ClassVar[str] = "base"
@@ -130,6 +136,9 @@ class LLM(ABC):
         self.max_tokens = int(self.config.get("max_tokens", 4096))
         self.max_retries = int(self.config.get("max_retries", 3))
         self.timeout = float(self.config.get("timeout", 300))
+        self.prompt_cache = self.config.get("prompt_cache")
+        if self.prompt_cache not in (None, "5m", "1h"):
+            raise LLMError(f"model config: prompt_cache must be 5m or 1h, got {self.prompt_cache!r}")
 
     def require(self, key: str) -> Any:
         value = self.config.get(key)

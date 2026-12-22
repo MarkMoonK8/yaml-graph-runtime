@@ -5,7 +5,8 @@ which suits Lambda: no long-lived server to operate.
 
 Server config (one file per server under ``mcp/``)::
 
-    command: my-mcp-server       # stdio transport (default when 'command' is set)
+    command: my-mcp-server       # stdio transport (default when 'command' is set);
+                                 # 'python' runs the current interpreter, e.g. args: [-m, pkg.main]
     args: [...]
     env: {...}
     allow: [query]               # tools exposed to the model; omit to expose all
@@ -44,7 +45,10 @@ def _require_mcp() -> None:
 
 
 def _resolve_command(cmd: str) -> str:
-    """Use PATH, else the directory of the running interpreter (virtualenv / Lambda package)."""
+    """``python`` is the running interpreter. Otherwise use PATH, else the directory of the
+    running interpreter (virtualenv)."""
+    if cmd in ("python", "python3"):
+        return sys.executable
     if shutil.which(cmd):
         return cmd
     local = Path(sys.executable).parent / cmd
@@ -78,6 +82,7 @@ class McpServer:
 
         if self.transport == "stdio":
             env = {k: str(v) for k, v in (self.config.get("env") or {}).items() if v not in (None, "")}
+            env.setdefault("PYTHONPATH", os.pathsep.join(p for p in sys.path if p))   # same packages (Lambda)
             params = StdioServerParameters(command=_resolve_command(self.config["command"]),
                                            args=list(self.config.get("args", [])), env=env or None)
             with open(os.devnull, "w") as devnull:

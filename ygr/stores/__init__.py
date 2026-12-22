@@ -2,10 +2,10 @@
 
 checkpointer   thread state, one checkpoint per superstep (needed for interrupts, threads,
                history and replay)
-store          long-term memory shared across threads (cooldowns, the memory tools of
+store          long-term memory shared across threads (``once`` edges, the memory tools of
                agent nodes, node caches)
 
-Stores are optional: a graph without interrupts, cooldowns, memory or caching needs none.
+Stores are optional: a graph without interrupts, ``once``, memory or caching needs none.
 One declaration per file under ``stores/``; the file name is the store name and, unless
 ``type`` says otherwise, also its type::
 
@@ -29,7 +29,7 @@ from ..plugins import Registry
 class Store(ABC):
     """Key -> JSON-serializable value, each with a time to live.
 
-    The engine namespaces its keys (``ckpt/...``, ``thread/...``, ``cooldown/...``, ``memory/...``,
+    The engine namespaces its keys (``lg/...``, ``once/...``, ``memory/...``,
     ``cache/...``), so one store can serve many graphs and both roles. Stores only save and fetch; meaning is the engine's concern.
     """
 

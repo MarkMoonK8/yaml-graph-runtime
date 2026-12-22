@@ -1,4 +1,4 @@
-"""Weather lookup for the rain-alert sample, using Open-Meteo (free, no API key)."""
+"""Weather lookup, using Open-Meteo (free, no API key). ``input`` comes from the graph."""
 import json
 import urllib.parse
 import urllib.request
@@ -9,11 +9,12 @@ def _get(url: str, params: dict) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
-def forecast(city: str) -> dict:
+def forecast(config: dict, input: dict) -> dict:
     """Tomorrow's precipitation forecast for a city: probability (%), amount (mm), temperatures (°C)."""
+    city = input["city"]
     places = _get("https://geocoding-api.open-meteo.com/v1/search", {"name": city, "count": 1}).get("results")
     if not places:
-        return {"error": f"city not found: {city}"}
+        raise ValueError(f"city not found: {city}")
     p = places[0]
     daily = _get("https://api.open-meteo.com/v1/forecast", {
         "latitude": p["latitude"], "longitude": p["longitude"], "timezone": "auto", "forecast_days": 2,

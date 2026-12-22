@@ -4,7 +4,7 @@ from ygr import load_project
 from ygr.errors import DefinitionError
 from ygr.expr import check, get_path, render, validate_condition
 from ygr.project import parse_duration
-from ygr.schema import extract_json, function_schema, validate
+from ygr.schema import extract_json, validate
 
 from conftest import ROOT, edit_yaml
 
@@ -49,20 +49,6 @@ def test_validate():
     assert validate({}, schema) == ["$.a: required"]
 
 
-def test_function_schema_from_signature():
-    from typing import Literal
-
-    def f(keyword: str, ids: list[str], mode: Literal["a", "b"], days: int = 2, strict: bool | None = None) -> dict:
-        """Find things."""
-
-    desc, schema = function_schema(f)
-    assert desc == "Find things."
-    assert schema["required"] == ["keyword", "ids", "mode"]
-    assert schema["properties"]["ids"] == {"type": "array", "items": {"type": "string"}}
-    assert schema["properties"]["mode"] == {"enum": ["a", "b"]}
-    assert schema["properties"]["strict"] == {"type": "boolean"}
-
-
 def test_extract_json_tolerates_fences_and_prose():
     assert extract_json('```json\n{"a": 1}\n```') == {"a": 1}
     assert extract_json('Here you go: {"a": 2} done') == {"a": 2}
@@ -94,14 +80,13 @@ def test_default_store_is_picked_in_ygr_yaml(project, monkeypatch):
 
 def test_project_loads(project):
     p = load_project(project)
-    assert set(p.graphs) == {"watch"} and set(p.mcp) == {"db"} and set(p.judges) == {"verdict"}
-    assert set(p.notify) == {"log", "slack"} and set(p.stores) == {"local"}
-    assert p.functions == {"word_count": "tools/text.py:word_count"}       # private _private is not a tool
+    assert set(p.graphs) == {"watch"} and set(p.mcp) == {"db"}
+    assert set(p.skills) == {"log", "style"} and set(p.stores) == {"local"}
     g = p.graphs["watch"]
-    assert list(g.nodes) == ["load", "recent", "analyze", "check", "send"]
-    assert g.store == "local" and g.checkpointer is None                  # cooldown needs a store; nothing pauses
-    assert g.nodes["load"].tool.name == "db__query" and g.nodes["analyze"].output.name == "verdict"
-    assert g.nodes["check"].judge.cooldown.ttl == 1800                    # node override of the judge's 1h
+    assert list(g.nodes) == ["load", "recent", "analyze", "log"]
+    assert g.store == "local" and g.checkpointer is None                  # 'once' needs a store; nothing pauses
+    assert g.nodes["load"].tool.name == "db__query"
+    assert [(e.when, e.once) for e in g.edges if e.kind == "when"] == [("counts look unusual", 1800)]
 
 
 def test_repository_definitions_load():
@@ -114,7 +99,7 @@ def test_repository_definitions_load():
 
 def test_edges_default_to_written_order(project):
     (project / "graphs" / "seq.yaml").write_text(
-        "nodes:\n  a: {type: agent, model: fast}\n  b: {type: notify, of: a, to: [log]}\n")
+        "nodes:\n  a: {type: agent, model: fast}\n  b: {type: skill, skill: log}\n")
     g = load_project(project).graphs["seq"]
     assert [(e.source, e.targets) for e in g.edges] == [("START", ("a",)), ("a", ("b",)), ("b", ("END",))]
     assert g.store is None and g.checkpointer is None
@@ -123,20 +108,25 @@ def test_edges_default_to_written_order(project):
 def test_mermaid(project):
     text = load_project(project).graphs["watch"].mermaid()
     assert "START --> load" in text and "recent -.->|join| analyze" in text
-    assert "check -->|check.passed eq True| send" in text and "check -->|else| END" in text
+    assert 'analyze -->|"counts look unusual"| log' in text and "log --> END" in text
 
 
-BASE = [["START", ["load", "recent"]], [["load", "recent"], "analyze"], ["analyze", "check"]]
+BASE = [["START", ["load", "recent"]], [["load", "recent"], "analyze"], ["analyze", "log"]]
+
+
+WHEN = {"from": "analyze", "to": "log", "when": "x"}
 
 
 @pytest.mark.parametrize("edges, error", [
-    (BASE + [["check", "nope"]], "unknown node 'nope'"),
-    ([["START", "analyze"], ["analyze", "END"], ["load", "END"], ["recent", "END"], ["check", "END"],
-      ["send", "END"]], "unreachable"),
-    (BASE + [["check", "END"]], "'send' has no outgoing edge"),
-    (BASE + [{"from": "check", "route": []}], "at least one branch"),
-    (BASE + [{"from": "check", "each": "x", "to": "END"}], "unknown node 'END'"),
-    (BASE + [{"from": "check"}], "needs 'to', 'route', 'each' or 'goto'"),
+    (BASE + [["log", "nope"]], "unknown node 'nope'"),
+    ([["START", "analyze"], ["analyze", "log"], ["load", "recent"], ["recent", "load"]], "unreachable"),
+    ([[["load", "recent"], "analyze"]], "no edge leads to it"),
+    (BASE + [{"from": "log", "route": []}], "at least one branch"),
+    (BASE + [{"from": "log", "each": "x", "to": "END"}], "unknown node 'END'"),
+    (BASE + [{"from": "log"}], "needs 'to', 'route', 'each' or 'goto'"),
+    (BASE[:2] + [{**WHEN, "when": {"path": "a", "eq": 1}}], "a condition on data goes in 'route'"),
+    (BASE[:2] + [{**WHEN, "every": "1h"}], "only from, to, when and once"),
+    (BASE[:2] + [{**WHEN, "from": "load"}, ["analyze", "END"]], "needs an agent"),
 ])
 def test_edge_errors(project, edges, error):
     edit_yaml(project / G, lambda d: d.update(edges=edges))
@@ -149,11 +139,15 @@ def test_edge_errors(project, edges, error):
     ("analyze", {"tools": ["db.drop_everything"]}, "allow"),
     ("load", {"tool": "db.drop_everything"}, "allow"),
     ("load", {"tool": None}, "'tool' is required"),
-    ("analyze", {"output": "nope"}, "unknown judge"),
+    ("analyze", {"output": "nope"}, "JSON Schema"),
+    ("analyze", {"output": {"schema": {}}}, "without its own 'output'"),
+    ("analyze", {"skills": ["nope"]}, "no skill 'nope'"),
+    ("analyze", {"tool": "db.query"}, "unknown key.*tool"),
+    ("analyze", {"tools": ["nope.query"]}, "'nope' is not declared"),
+    ("analyze", {"type": "http"}, "'type' must be one of"),
     ("analyze", {"type": "robot"}, "'type' must be one of"),
-    ("check", {"of": "send"}, "must be an agent, tool or function node"),
-    ("send", {"to": ["pager"]}, "'pager' is not declared"),
-    ("send", {"of": None}, "give 'of'"),
+    ("log", {"skill": "pager"}, "no skill 'pager'"),
+    ("log", {"skill": "style"}, "no skill 'style' with code to run"),
 ])
 def test_node_errors(project, node, changes, error):
     node_edit(project, node, **changes)
@@ -167,38 +161,36 @@ def test_reserved_node_id(project):
         load_project(project)
 
 
-def test_judge_defaults_to_the_agent_output(project):
-    node_edit(project, "analyze", output=None)
-    with pytest.raises(DefinitionError, match="'judge' is required"):
-        load_project(project)
-    node_edit(project, "check", judge="verdict")
-    assert load_project(project).graphs["watch"].nodes["check"].judge.name == "verdict"
-
-
-def test_judge_can_check_a_tool_result(project):
-    (project / "judges" / "rows.yaml").write_text("schema: {type: object}\npass: {path: rows, exists: true}\n")
-    node_edit(project, "check", of="recent", judge="rows", cooldown=None)
-    assert load_project(project).graphs["watch"].nodes["check"].judge.name == "rows"
-
-
 def test_paths_cannot_leave_the_project(project):
     node_edit(project, "analyze", rules=["../../../etc/passwd.txt"])
     with pytest.raises(DefinitionError, match="leaves the project"):
         load_project(project)
 
 
-def test_graph_local_tool(project):
-    (project / "graphs" / "watch" / "helper.py").write_text("def ping(x: int) -> int:\n    \"\"\"Echo.\"\"\"\n    return x\n")
-    node_edit(project, "analyze", tools=["helper.py:ping", "word_count"])
-    tools = load_project(project).graphs["watch"].nodes["analyze"].tools
-    assert [(t.name, t.ref) for t in tools] == [("ping", "graphs/watch/helper.py:ping"),
-                                                ("word_count", "tools/text.py:word_count")]
+def test_state_can_start_from_a_file(project):
+    d = project / "graphs" / "watch"
+    (d / "notes.md").write_text("# hello\n")
+    (d / "terms.yaml").write_text("list: [a, b]\n")
+    edit_yaml(project / G, lambda g: g["state"].update(notes={"file": "notes.md"}, terms={"file": "terms.yaml"}))
+    channels = load_project(project).graphs["watch"].channels
+    assert channels["notes"].default == "# hello\n" and channels["terms"].default == {"list": ["a", "b"]}
+
+
+@pytest.mark.parametrize("spec, error", [
+    ({"file": "missing.yaml"}, "file not found"),
+    ({"file": "../../../outside.yaml"}, "path leaves the project"),
+    ({"file": "rules.md", "default": 1}, "not both"),
+])
+def test_state_file_errors(project, spec, error):
+    edit_yaml(project / G, lambda g: g["state"].update(x=spec))
+    with pytest.raises(DefinitionError, match=error):
+        load_project(project)
 
 
 def test_store_rules(project):
     import shutil
     shutil.rmtree(project / "stores")
-    with pytest.raises(DefinitionError, match="it uses a judge with a cooldown"):
+    with pytest.raises(DefinitionError, match="it uses 'once'"):
         load_project(project)
     (project / "stores").mkdir()
     (project / "stores" / "a.yaml").write_text("type: memory\n")
@@ -207,14 +199,8 @@ def test_store_rules(project):
         load_project(project)
 
 
-@pytest.mark.parametrize("key", ["jobs", "flows", "state"])
+@pytest.mark.parametrize("key", ["jobs", "flows", "state", "notify", "judges", "tools"])
 def test_old_layout_is_rejected(project, key):
     edit_yaml(project / "ygr.yaml", lambda c: c.update({key: "x/*"}))
     with pytest.raises(DefinitionError, match="no longer supported"):
-        load_project(project)
-
-
-def test_judge_needs_schema(project):
-    (project / "judges" / "empty.yaml").write_text("instructions: hi\n")
-    with pytest.raises(DefinitionError, match="schema"):
         load_project(project)

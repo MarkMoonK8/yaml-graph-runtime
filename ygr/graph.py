@@ -1,49 +1,45 @@
-"""Graph executor: LangGraph's Pregel loop over a YAML-defined graph.
+"""Runs a YAML-defined graph on LangGraph.
 
-One invocation runs supersteps until no task is left, a node interrupts, or the recursion
-limit is hit:
+The YAML is translated into a LangGraph ``StateGraph`` and LangGraph does the rest: parallel
+supersteps, joins, reducers, Send, retries, checkpoints, interrupts, replay and subgraphs.
 
-    1. run every task of the superstep in parallel; each reads the state as it was when the
-       superstep began
-    2. apply all their writes through the channel reducers, in task order
-    3. schedule the next tasks from the edges of the nodes that just ran:
-         static edge        the target
-         join [a, b] -> c   c, once every source has run since c was last triggered
-         route              the targets of the first branch whose condition holds
-         each (Send)        one task of the target per item of a list, the item bound by name
-         goto               the node(s) named by a value in the state
-    4. save a checkpoint
+    YAML                          LangGraph
+    state: {x: append}            a state key with a reducer
+    nodes                         add_node(..., retry_policy)
+    [a, b] / [[a, b], c]          add_edge("a", "b") / add_edge(["a", "b"], "c")
+    {from, route} / {from, goto}  add_conditional_edges
+    {from, each, to}              add_conditional_edges returning Send
+    {from, to, when, once}        add_conditional_edges (ygr.choice)
+    type: interrupt | approve     interrupt() / Command(resume=...)
+    type: graph                   a compiled subgraph called from the node
+    interrupt_before / _after     compile(interrupt_before=..., interrupt_after=...)
 
-A node's result is written to the channel of its own name (for tasks started by ``each``, the
-list of results in item order); ``update:`` writes to declared channels as well.
-
-An interrupt (an ``interrupt``/``approve`` node, or ``interrupt_before``/``interrupt_after``)
-saves the checkpoint, including the writes of tasks that did finish, and returns. Resuming
-re-runs only the interrupted tasks, giving each its resume value. A failed task works the
-same way: resuming the thread retries only what failed.
+A node's result is kept under the node's name (for an ``each`` target, the list of results in
+item order); ``update:`` writes to declared channels as well.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
+import re
 import threading
-import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Annotated, Any, Callable, TypedDict
 
-from . import reducers
-from .agent import run_agent
-from .checkpoint import Checkpointer
-from .errors import AgentError, DefinitionError, YgrError
+from langchain_core.runnables import RunnableConfig
+from langgraph import graph as lg
+from langgraph.errors import GraphBubbleUp, GraphRecursionError, InvalidUpdateError
+from langgraph.types import Command as LgCommand
+from langgraph.types import RetryPolicy, Send
+
+from . import choice, reducers
+from .errors import YgrError
 from .expr import check, get_path, render
-from .judge import cooldown_key, evaluate, parse_output
 from .llm import Usage
-from .project import (END, START, AgentNode, Edge, FunctionNode, Graph, GraphNode, InterruptNode, JudgeNode,
-                      Node, NotifyNode, ToolNode)
+from .nodes import Call, Command, NodeRunner
+from .project import END, START, Edge, Graph, GraphNode, InterruptNode, Node
 from .schema import validate
 
 if TYPE_CHECKING:
@@ -52,24 +48,16 @@ if TYPE_CHECKING:
 log = logging.getLogger("ygr")
 Emit = Callable[[dict], None]
 
+# State keys the engine adds next to the declared channels ('.' and ':' cannot appear in YAML names).
+PATH, USAGE, DRY_RUN, EACH = "ygr.path", "ygr.usage", "ygr.dry_run", "ygr.each"
+
 
 # ---------------------------------------------------------------- public types
 @dataclass
-class Command:
-    """What a function node may return instead of a plain value.
-
-    result  stored in the node's own channel
-    update  writes to declared channels (through their reducers)
-    """
-    result: Any = None
-    update: dict = field(default_factory=dict)
-
-
-@dataclass
 class Interrupt:
-    task: str                      # task id: the key when several interrupts wait at once
+    task: str                      # interrupt id: the key when several interrupts wait at once
     node: str
-    value: Any                     # what the node asks (rendered ``ask``, or a subgraph's interrupts)
+    value: Any                     # what the node asks (rendered ``ask``)
     schema: dict | None = None     # shape the resume value must have
 
 
@@ -94,42 +82,125 @@ class Run:
         return d
 
 
-@dataclass
-class _Task:
-    id: str
-    node: str
-    item: Any = None
-    alias: str | None = None       # set for tasks started by ``each``
-    index: int = 0                 # position among this node's tasks in the superstep
-    visit: int = 1                 # how many times the node has been scheduled in the thread
-
-
-class _Paused(Exception):
-    def __init__(self, value: Any, schema: dict | None = None):
-        super().__init__("interrupted")
-        self.value, self.schema = value, schema
-
-
-class _NoAnswer:
-    def __repr__(self):
-        return "<no answer>"
-
-
-_NO = _NoAnswer()
-
-
 # ---------------------------------------------------------------- executor
 class Executor:
     def __init__(self, runtime: "Runtime", graph: Graph, *, model: str | None = None, mock=None,
-                 emit: Emit | None = None, dry_run: bool = False, checkpointer: Checkpointer | None = None,
+                 emit: Emit | None = None, dry_run: bool = False, checkpointer=None,
                  namespace: tuple[str, ...] = ()):
-        self.rt, self.g = runtime, graph
-        self.model, self.mock, self.dry_run = model, mock, dry_run
-        self.namespace = namespace
-        self._emit_fn = emit
-        self._emit_lock = threading.Lock()
-        self.cp = checkpointer or Checkpointer(runtime.store(graph.checkpointer), graph.ttl)
-        self.reducers = {c.name: reducers.resolve(c.reducer, runtime.function) for c in graph.channels.values()}
+        self.rt, self.g, self.dry_run, self.namespace = runtime, graph, dry_run, namespace
+        self.model, self.mock = model, mock
+        self._emit_fn, self._emit_lock = emit, threading.Lock()
+        self.reducers = {c.name: reducers.BUILTIN[c.reducer] for c in graph.channels.values()}
+        self.nodes = NodeRunner(runtime, graph, model, mock, self._event, streaming=emit is not None)
+        self.app = self._compile(checkpointer)
+
+    # ------------------------------------------------------------ YAML -> LangGraph
+    def _compile(self, checkpointer):
+        keys: dict[str, Any] = {name: Annotated[Any, fn] for name, fn in self.reducers.items()}
+        keys.update({_result(n): Annotated[Any, _gather] for n in self.g.nodes})
+        keys.update({PATH: Annotated[list, reducers.append], USAGE: Annotated[Any, _add_usage],
+                     DRY_RUN: Annotated[Any, reducers.replace]})
+        b = lg.StateGraph(TypedDict("State", keys))
+        for node in self.g.nodes.values():
+            r = node.retry
+            b.add_node(node.id, self._node(node), retry_policy=RetryPolicy(
+                max_attempts=r.attempts, initial_interval=r.backoff, max_interval=r.max_backoff,
+                jitter=False, retry_on=Exception) if r else None)
+        for i, e in enumerate(self.g.edges):
+            if e.kind == "static":
+                src = [_name(s) for s in e.sources]
+                b.add_edge(src if len(src) > 1 else src[0], _name(e.targets[0]))
+            else:
+                targets = e.possible_targets() | ({END} if e.kind == "goto" else set())
+                b.add_conditional_edges(_name(e.source), self._branch(e, i), [_name(t) for t in targets])
+        return b.compile(checkpointer=checkpointer, name=self.g.name,
+                         interrupt_before=list(self.g.interrupt_before) or None,
+                         interrupt_after=list(self.g.interrupt_after) or None)
+
+    def _node(self, node: Node):
+        def run(state, config: RunnableConfig):
+            each = state.get(EACH)
+            ctx = self._ctx(state, config)
+            visit = (state.get(PATH) or []).count(node.id) + (each["index"] if each else 0) + 1
+            call = Call(ctx, config["metadata"].get("langgraph_checkpoint_ns", node.id), visit,
+                        bool(state.get(DRY_RUN)))
+            self._event("task", node=node.id, task=call.task, item=each["item"] if each else None)
+            log.info("[%s] %s%s", self.g.name, node.id, f" [{each['index']}]" if each else "")
+            try:
+                if isinstance(node, GraphNode):
+                    (value, usage), cached = self._subgraph(node, call, config), False
+                    command = Command(result=value)
+                else:
+                    command, usage, cached = self.nodes.run(node, call)
+                updates = self._updates(node, ctx, command)
+                self._remember(node, ctx, call.dry_run)
+            except GraphBubbleUp:                       # an interrupt, not an error
+                raise
+            except Exception as e:  # noqa: BLE001 - say which node failed
+                raise YgrError(f"[{node.id}] {_message(e)}") from e
+            self._event("updates", node=node.id, task=call.task, result=command.result, update=dict(updates),
+                        cached=cached)
+            result = {"step": _step(config), "value": [command.result]} if each else {"value": command.result}
+            return LgCommand(update=[(_result(node.id), result), *updates, (PATH, [node.id]),
+                                     (USAGE, usage.to_dict())])
+        return run
+
+    def _updates(self, node: Node, ctx: dict, command: Command) -> list[tuple[str, Any]]:
+        for k in command.update or {}:
+            if k not in self.g.channels:
+                raise YgrError(f"returned an update for '{k}', which is not a state channel")
+        local = {**ctx, "result": command.result}
+        return list((command.update or {}).items()) + [(k, render(v, local)) for k, v in node.update.items()]
+
+    def _subgraph(self, node: GraphNode, call: Call, config: RunnableConfig) -> tuple[Any, Usage]:
+        """Called with the node's config, so LangGraph keeps the child's checkpoints in the parent's thread
+        and an interrupt inside the child pauses the parent."""
+        child = Executor(self.rt, self.rt.graph(node.graph), model=self.model, mock=self.mock, emit=self._emit_fn,
+                         namespace=self.namespace + (f"{node.id}:{call.visit}",))
+        out = child.app.invoke(child._start(render(node.input, call.ctx), call.dry_run),
+                               {**config, **child._limits()})
+        return child._state(out), Usage(**(out.get(USAGE) or {}))
+
+    def _take(self, e: Edge, ctx: dict) -> bool:
+        result = ctx.get(e.source)
+        if not choice.chosen(e, result):
+            return False
+        if e.once and not choice.fresh(self.g.name, e, result, self.rt.store(self.g.store))[0]:
+            log.info("  %s -> %s: not taken, already done within %ds", e.source, e.targets[0], e.once)
+            return False
+        return True
+
+    def _remember(self, node: Node, ctx: dict, dry_run: bool) -> None:
+        """The node worked: start the period of the ``once`` edges that led to it."""
+        for e in self.g.edges:
+            if e.once and not dry_run and e.targets[0] == node.id and choice.chosen(e, ctx.get(e.source)):
+                store = self.rt.store(self.g.store)
+                choice.remember(choice.fresh(self.g.name, e, ctx.get(e.source), store)[1], e, store)
+
+    def _branch(self, e: Edge, index: int):
+        def route(state, config: RunnableConfig):
+            ctx = self._ctx(state, config)
+            if e.kind == "send":
+                items = get_path(ctx, e.each)
+                if items is not None and not isinstance(items, list):
+                    raise YgrError(f"edge {e.source} -> {e.targets[0]} (each {e.each}): expected a list, "
+                                   f"got {type(items).__name__}")
+                return [Send(e.targets[0], {**state, EACH: {"as": e.alias, "item": item, "index": i}})
+                        for i, item in enumerate(items or [])]
+            if e.kind == "route":
+                hit = next((r for r in e.routes if r.when is None or check(r.when, ctx)), None)
+                return [_name(t) for t in hit.targets] if hit else []
+            if e.kind == "when":
+                return e.targets if self._take(e, ctx) else []
+            value = get_path(ctx, e.goto)              # goto
+            names = [str(v) for v in (value if isinstance(value, list) else [value]) if v not in (None, "")]
+            bad = [n for n in names if n != END and n not in e.allowed]
+            if bad:
+                raise YgrError(f"goto from '{e.source}': {', '.join(bad)} is not allowed "
+                               f"(allowed: {', '.join(e.allowed)})")
+            return [_name(n) for n in names]
+        route.__name__ = f"{e.kind}_{index}"           # branch names are unique per source
+        return route
 
     # ------------------------------------------------------------ entry points
     def invoke(self, input: dict | None = None, thread_id: str | None = None,
@@ -143,429 +214,175 @@ class Executor:
             if k not in self.g.channels:
                 raise YgrError(f"graph '{self.g.name}': input '{k}' is not a state channel "
                                f"(channels: {', '.join(self.g.channels) or 'none'})")
-        prev = self.cp.get(self.g.name, thread_id, checkpoint_id)
-        if checkpoint_id and prev is None:
-            raise YgrError(f"thread '{thread_id}' has no checkpoint {checkpoint_id}")
-        if prev and checkpoint_id and not input:
+        config = self._config(thread_id, checkpoint_id)
+        snap = self.app.get_state(config)
+        if snap.created_at is None:
+            if checkpoint_id:
+                raise YgrError(f"thread '{thread_id}' has no checkpoint {checkpoint_id}")
+            start = self._start(input, self.dry_run)
+        elif checkpoint_id and not input:
             log.info("[%s] thread %s: replay from checkpoint %s", self.g.name, thread_id, checkpoint_id)
-            self.dry_run = self.dry_run or bool(prev.get("dry_run"))
-            ck = self._fork(prev)
-            return self._loop(self._save(ck), resume=None)
-        if prev and prev["status"] == "interrupted" and not checkpoint_id:
-            raise YgrError(f"thread '{thread_id}' is waiting at {', '.join(prev['next'])}; resume it instead")
-
-        if prev:
-            state, path, step, usage = prev["state"], prev["path"], prev["step"], prev.get("usage") or {}
+            return self._drive(None, config)
         else:
-            state = {c.name: _copy(c.default) for c in self.g.channels.values()}
-            path, step, usage = [], -1, {}
-        ck = {"thread": thread_id, "graph": self.g.name, "parent": prev["id"] if prev else None,
-              "step": step + 1, "state": self._apply(state, list(input.items())), "tasks": [], "next": [],
-              "barriers": {}, "pending": {}, "interrupts": [], "skip_before": False, "path": path,
-              "usage": usage, "status": "running", "source": "input", "error": None, "dry_run": self.dry_run}
-        self._set_tasks(ck, self._schedule(ck, [START]))
+            run = self._as_run(snap)
+            if run.status == "interrupted" and not checkpoint_id:
+                raise YgrError(f"thread '{thread_id}' is waiting at {', '.join(run.next)}; resume it instead")
+            start = {**input, DRY_RUN: self.dry_run}
         log.info("[%s] thread %s: start%s", self.g.name, thread_id, " (dry-run)" if self.dry_run else "")
-        return self._loop(self._save(ck), resume=None)
+        return self._drive(start, config)
 
     def resume(self, thread_id: str, value: Any = None) -> Run:
         """Continue an interrupted or failed thread. ``value`` answers the interrupt: one value
         when a single task waits, else ``{task_id: value}``."""
-        ck = self._load(thread_id)
-        if ck["status"] not in ("interrupted", "failed"):
-            raise YgrError(f"thread '{thread_id}' is {ck['status']}; nothing to resume")
-        self.dry_run = self.dry_run or bool(ck.get("dry_run"))
-        answers: dict = {}
-        if ck["status"] == "interrupted":
-            ids = [i["task"] for i in ck["interrupts"]]
+        run = self.state(thread_id)
+        if run.status not in ("interrupted", "failed"):
+            raise YgrError(f"thread '{thread_id}' is {run.status}; nothing to resume")
+        command = None                                 # retry what failed / pass interrupt_before or _after
+        asked = [i for i in run.interrupts if i.task]
+        if run.status == "interrupted" and asked:
+            ids = [i.task for i in asked]
             if len(ids) == 1:
                 answers = {ids[0]: value}
-            elif isinstance(value, dict) and set(value) <= set(ids):
+            elif isinstance(value, dict) and value and set(value) <= set(ids):
                 answers = value
             else:
                 raise YgrError(f"{len(ids)} interrupts are waiting ({', '.join(ids)}); "
                                f"resume with {{task_id: value}}")
-            for i in ck["interrupts"]:
-                if i["task"] in answers and i.get("schema"):
-                    problems = validate(answers[i["task"]], i["schema"])
-                    if problems:
-                        raise YgrError(f"resume value for '{i['node']}' is invalid: {problems[:5]}")
+            for i in asked:
+                if i.task in answers:
+                    _check_answer(i.node, answers[i.task], i.schema)
+            command = LgCommand(resume=answers)
+        elif value is not None and len(run.next) == 1 and isinstance(self.g.nodes[run.next[0]], InterruptNode):
+            node = self.g.nodes[run.next[0]]           # after update_state the question has not been asked again
+            _check_answer(node.id, value, node.schema)
+            command = LgCommand(resume=value)
         log.info("[%s] thread %s: resume", self.g.name, thread_id)
-        ck["error"] = None
-        return self._loop(ck, resume=answers)
+        return self._drive(command, self._config(thread_id))
 
     def update_state(self, thread_id: str, values: dict, as_node: str | None = None,
                      checkpoint_id: str | None = None) -> Run:
         """Write ``values`` into the state through the reducers, as a new checkpoint. With
         ``as_node`` the writes count as that node's and the next tasks are what would follow it.
         With ``checkpoint_id`` the update forks from that point in history."""
-        ck = self._load(thread_id, checkpoint_id)
+        self.state(thread_id, checkpoint_id)           # must exist
         for k in values:
             if k not in self.g.channels and k not in self.g.nodes:
                 raise YgrError(f"'{k}' is neither a state channel nor a node")
         if as_node is not None and as_node not in self.g.nodes:
             raise YgrError(f"unknown node '{as_node}'")
-        ck = self._fork(ck) if checkpoint_id else ck
-        ck["source"] = "update"
-        ck["state"] = self._apply(ck["state"], list(values.items()))
+        writes = {(k if k in self.g.channels else _result(k)): (v if k in self.g.channels else {"value": v})
+                  for k, v in values.items()}
         if as_node:
-            ck["path"] = ck["path"] + [as_node]
-            ck["pending"], ck["interrupts"], ck["skip_before"] = {}, [], False
-            self._set_tasks(ck, self._schedule(ck, [as_node]))
-            ck["status"] = "interrupted" if ck["tasks"] else "completed"
-            if ck["tasks"]:
-                ck["interrupts"] = [asdict(Interrupt(f"update:{as_node}", as_node, {"updated": as_node}))]
-                ck["skip_before"] = True
-        return self._as_run(self._save(ck))
+            writes[PATH] = [as_node]
+        try:
+            self.app.update_state(self._config(thread_id, checkpoint_id), writes, as_node=as_node)
+        except InvalidUpdateError as e:
+            raise YgrError(f"{e} (name the node with as_node)") from e
+        return self.state(thread_id)
 
     def state(self, thread_id: str, checkpoint_id: str | None = None) -> Run:
-        return self._as_run(self._load(thread_id, checkpoint_id))
-
-    def history(self, thread_id: str) -> list[dict]:
-        return self.cp.history(self.g.name, thread_id)
-
-    # ------------------------------------------------------------ the loop
-    def _loop(self, ck: dict, resume: dict | None) -> Run:
-        steps = 0
-        try:
-            while ck["tasks"]:
-                tasks = [_Task(**t) for t in ck["tasks"]]
-                if steps >= self.g.recursion_limit:
-                    raise YgrError(f"recursion limit {self.g.recursion_limit} reached without finishing "
-                                   f"(raise 'recursion_limit' if the graph loops on purpose)")
-                before = [t for t in tasks if t.node in self.g.interrupt_before]
-                if before and not ck["skip_before"] and resume is None:
-                    ck["interrupts"] = [asdict(Interrupt(t.id, t.node, {"before": t.node})) for t in before]
-                    return self._pause(ck)
-                ck["skip_before"] = False
-                ck["status"] = "running"
-
-                self._event("superstep", step=ck["step"], tasks=[t.node for t in tasks])
-                done, paused, failed = self._run_tasks(ck, tasks, resume or {})
-                resume = None
-                ck["pending"].update(done)
-                if failed:
-                    raise failed
-                if paused:
-                    ck["interrupts"] = [asdict(i) for i in paused]
-                    return self._pause(ck)
-
-                writes = [w for t in tasks for w in ck["pending"][t.id]["writes"]]
-                ck["state"] = self._apply(ck["state"], writes, tasks)
-                usage = Usage(**ck["usage"]) if ck["usage"] else Usage()
-                for t in tasks:
-                    ck["path"].append(t.node)
-                    usage = usage + Usage(**ck["pending"][t.id]["usage"])
-                ck["usage"] = usage.to_dict()
-                ran = list(dict.fromkeys(t.node for t in tasks))
-                ck["pending"], ck["interrupts"] = {}, []
-                ck["step"] += 1
-                ck["source"] = "loop"
-                self._set_tasks(ck, self._schedule(ck, ran))
-                steps += 1
-                self._event("values", step=ck["step"], state=ck["state"])
-                after = [n for n in ran if n in self.g.interrupt_after]
-                if after and ck["tasks"]:
-                    ck["interrupts"] = [asdict(Interrupt(f"after:{n}", n, {"after": n})) for n in after]
-                    ck["skip_before"] = True
-                    return self._pause(ck)
-                if ck["tasks"]:
-                    ck = self._save(ck)
-            ck["status"] = "completed"
-            ck = self._save(ck)
-            log.info("[%s] thread %s: completed", self.g.name, ck["thread"])
-            self._event("end", status="completed")
-            return self._as_run(ck)
-        except Exception as e:  # noqa: BLE001 - the thread keeps its checkpoint; resume retries
-            ck["status"], ck["error"] = "failed", str(e) if isinstance(e, YgrError) else f"{type(e).__name__}: {e}"
-            ck = self._save(ck)
-            log.error("[%s] thread %s failed: %s", self.g.name, ck["thread"], ck["error"])
-            self._event("end", status="failed", error=ck["error"])
-            return self._as_run(ck)
-
-    def _pause(self, ck: dict) -> Run:
-        ck["status"] = "interrupted"
-        ck = self._save(ck)
-        log.info("[%s] thread %s: interrupted at %s", self.g.name, ck["thread"],
-                 ", ".join(i["node"] for i in ck["interrupts"]))
-        self._event("interrupt", interrupts=ck["interrupts"])
-        return self._as_run(ck)
-
-    def _run_tasks(self, ck: dict, tasks: list[_Task], resume: dict):
-        todo = [t for t in tasks if t.id not in ck["pending"]]
-        snapshot = ck["state"]
-
-        def one(t: _Task):
-            try:
-                return True, self._task(ck, t, snapshot, resume.get(t.id, _NO))
-            except Exception as e:  # noqa: BLE001 - collected per task
-                return False, e
-
-        workers = max(1, min(self.g.max_concurrency, len(todo)))
-        if workers == 1:
-            outcomes = [one(t) for t in todo]
-        else:
-            with ThreadPoolExecutor(workers, thread_name_prefix=f"ygr-{self.g.name}") as pool:
-                outcomes = list(pool.map(one, todo))
-        done, paused, failed = {}, [], None
-        for t, (ok, value) in zip(todo, outcomes):
-            if ok:
-                done[t.id] = value
-            elif isinstance(value, _Paused):
-                paused.append(Interrupt(t.id, t.node, value.value, value.schema))
-            else:
-                failed = failed or value
-        return done, paused, failed
-
-    # ------------------------------------------------------------ one task
-    def _task(self, ck: dict, t: _Task, state: dict, answer: Any) -> dict:
-        node = self.g.nodes[t.node]
-        ctx = self._ctx(ck, state, t)
-        self._event("task", node=t.node, task=t.id, item=t.item if t.alias else None)
-        log.info("[%s] %s%s", self.g.name, t.node, f" [{t.index}]" if t.alias else "")
-
-        cache_key = None
-        if node.cache:
-            digest = hashlib.sha256(json.dumps(_cache_input(node, ctx), sort_keys=True, default=str)
-                                    .encode()).hexdigest()[:24]
-            cache_key = f"cache/{self.g.name}/{node.id}/{digest}"
-            hit = self.rt.store(self.g.store).get_one(cache_key)
-            if hit is not None:
-                log.info("  %s: cached", t.node)
-                return self._writes(node, t, ctx, Command(**hit), Usage(), cached=True)
-
-        attempts = node.retry.attempts if node.retry else 1
-        for attempt in range(1, attempts + 1):
-            try:
-                value, usage = self._execute(node, t, ctx, ck, answer)
-                break
-            except _Paused:
-                raise
-            except Exception as e:  # noqa: BLE001
-                if attempt >= attempts:
-                    msg = str(e) if isinstance(e, YgrError) else f"{type(e).__name__}: {e}"
-                    raise YgrError(f"[{t.node}] {msg}") from e
-                delay = min(node.retry.backoff * 2 ** (attempt - 1), node.retry.max_backoff)
-                log.warning("  %s failed (%s); retry %d/%d in %.1fs", t.node, e, attempt, attempts - 1, delay)
-                time.sleep(delay)
-        command = value if isinstance(value, Command) else Command(result=value)
-        if cache_key:
-            self.rt.store(self.g.store).put({cache_key: asdict(command)}, ttl=node.cache)
-        return self._writes(node, t, ctx, command, usage)
-
-    def _writes(self, node: Node, t: _Task, ctx: dict, command: Command, usage: Usage,
-                cached: bool = False) -> dict:
-        updates = []
-        for k, v in (command.update or {}).items():
-            if k not in self.g.channels:
-                raise YgrError(f"[{node.id}] returned an update for '{k}', which is not a state channel")
-            updates.append((k, v))
-        local = {**ctx, "result": command.result}
-        updates += [(k, render(v, local)) for k, v in node.update.items()]
-        self._event("updates", node=node.id, task=t.id, result=command.result, update=dict(updates), cached=cached)
-        return {"writes": [(node.id, command.result)] + updates, "usage": usage.to_dict()}
-
-    def _execute(self, node: Node, t: _Task, ctx: dict, ck: dict, answer: Any) -> tuple[Any, Usage]:
-        if isinstance(node, AgentNode):
-            return self._agent(node, t, ctx)
-        if isinstance(node, ToolNode):
-            return self.rt.tool(node.tool).call(render(node.args, ctx)), Usage()
-        if isinstance(node, FunctionNode):
-            return self.rt.function(node.call)(_view(ctx)), Usage()
-        if isinstance(node, JudgeNode):
-            target = ctx.get(node.of)
-            output = target.get("output") if isinstance(self.g.nodes[node.of], AgentNode) and isinstance(target, dict) \
-                else target
-            if output is None:
-                raise AgentError(f"'{node.of}' has no output to judge")
-            verdict = evaluate(node.judge, output, self.rt.store(self.g.store), f"{self.g.name}/{node.id}")
-            log.info("  %s: %s", "passed" if verdict.passed else "not passed", verdict.reason)
-            return verdict.to_dict(), Usage()
-        if isinstance(node, NotifyNode):
-            return self._notify(node, ctx), Usage()
-        if isinstance(node, InterruptNode):
-            if answer is _NO:
-                ask = render(node.ask, ctx)
-                for ch in node.notify:
-                    self.rt.send(ch, f"{_as_text(ask)}\n\n(graph {self.g.name}, thread {ck['thread']})", self.dry_run)
-                raise _Paused(ask, node.schema)
-            return answer, Usage()
-        if isinstance(node, GraphNode):
-            return self._subgraph(node, t, ctx, ck, answer)
-        raise DefinitionError(f"unsupported node type '{node.type}'")
-
-    def _agent(self, node: AgentNode, t: _Task, ctx: dict) -> tuple[Any, Usage]:
-        user_input = str(render(node.input, ctx))
-        history = ctx.get(node.conversation) if node.conversation else None
-        memory = (self.rt.store(self.g.store), str(render(node.memory, ctx))) if node.memory else None
-        llm = self.rt.llm(self.g, node, self.model, self.mock, visit=t.visit)
-        on_text = None
-        if self._emit_fn:
-            def on_text(chunk: str):
-                self._event("messages", node=node.id, task=t.id, text=chunk)
-        res = run_agent(node, llm, self.rt.toolset(node), user_input, self.rt.project.prompts,
-                        history=history, memory=memory, on_text=on_text)
-        output = parse_output(node.output, res.text) if node.output else None
-        log.info("  %s: %d turns, %d tool calls, %d tokens", node.id, res.turns, len(res.trace), res.usage.total)
-        result = {"output": output, "text": res.text, "input": user_input, "turns": res.turns,
-                  "tools": [asdict(x) for x in res.trace]}
-        if node.conversation:
-            said = [{"id": f"{t.id}/user", "role": "user", "content": user_input},
-                    {"id": f"{t.id}/assistant", "role": "assistant", "content": res.text}]
-            return Command(result=result, update={node.conversation: said}), res.usage
-        return result, res.usage
-
-    def _notify(self, node: NotifyNode, ctx: dict) -> dict:
-        src = ctx.get(node.of) if node.of else None
-        judge_node = self.g.nodes.get(node.of) if node.of else None
-        if isinstance(judge_node, JudgeNode) and isinstance(src, dict):
-            judge = judge_node.judge
-            default = render(judge.message, {**ctx, "output": src.get("output")}) if judge.message else src.get("output")
-        else:
-            judge_node = None
-            default = src.get("text") if isinstance(src, dict) and "text" in src else src
-        deliveries = [self.rt.send(tg.channel, _as_text(render(tg.text, ctx) if tg.text else default), self.dry_run)
-                      for tg in node.targets]
-        if judge_node and src.get("keys") and not self.dry_run and any(d.ok for d in deliveries):
-            scope = f"{self.g.name}/{judge_node.id}"
-            self.rt.store(self.g.store).put({cooldown_key(scope, k): time.time() for k in src["keys"]},
-                                            ttl=judge_node.judge.cooldown.ttl)
-        failed = [d.channel for d in deliveries if not d.ok]
-        if failed:
-            raise YgrError(f"delivery failed: {', '.join(failed)}")
-        return {"ok": True, "channels": [asdict(d) for d in deliveries]}
-
-    def _subgraph(self, node: GraphNode, t: _Task, ctx: dict, ck: dict, answer: Any) -> tuple[Any, Usage]:
-        child_graph = self.rt.graph(node.graph)
-        cp = self.cp if child_graph.checkpointer is None else self.rt.checkpointer(child_graph)
-        child = Executor(self.rt, child_graph, model=self.model, mock=self.mock, emit=self._emit_fn,
-                         dry_run=self.dry_run, checkpointer=cp, namespace=self.namespace + (f"{node.id}:{t.visit}",))
-        thread = f"{ck['thread']}/{node.id}/{t.visit}"
-        existing = child.cp.get(child_graph.name, thread)
-        if existing and existing["status"] == "interrupted" and answer is not _NO:
-            run = child.resume(thread, answer)
-        elif existing and existing["status"] == "failed":
-            run = child.resume(thread)
-        elif existing and existing["status"] == "completed":
-            run = child.state(thread)
-        else:
-            run = child.invoke(render(node.input, ctx), thread_id=thread)
-        if run.status == "interrupted":
-            inner = run.interrupts
-            raise _Paused({"graph": node.graph, "thread": thread, "interrupts": [asdict(i) for i in inner]},
-                          inner[0].schema if len(inner) == 1 else None)
-        if run.status == "failed":
-            raise YgrError(f"subgraph '{node.graph}' failed: {run.error}")
-        return run.state, run.usage
-
-    # ------------------------------------------------------------ scheduling
-    def _schedule(self, ck: dict, ran: list[str]) -> list[_Task]:
-        ctx = self._ctx(ck)
-        static: list[str] = []
-        sends: list[tuple[str, Any, str]] = []
-        for src in ran:
-            for e in self.g.out_edges(src):
-                if e.kind == "send":
-                    items = get_path(ctx, e.each)
-                    items = [] if items is None else items
-                    if not isinstance(items, list):
-                        raise YgrError(f"edge {src} -> {e.targets[0]} (each {e.each}): expected a list, "
-                                       f"got {type(items).__name__}")
-                    sends += [(e.targets[0], item, e.alias) for item in items]
-                else:
-                    static += [x for x in self._targets(e, src, ctx, ck["barriers"]) if x not in static]
-        tasks: list[_Task] = []
-        counts: dict[str, int] = {}
-
-        def add(node: str, item: Any = None, alias: str | None = None):
-            i = counts.get(node, 0)
-            counts[node] = i + 1
-            visit = ck["path"].count(node) + i + 1
-            tasks.append(_Task(f"{ck['step']}:{node}:{i}", node, item, alias, i, visit))
-
-        for n in static:
-            if n != END:
-                add(n)
-        for n, item, alias in sends:
-            add(n, item, alias)
-        return tasks
-
-    def _targets(self, e: Edge, src: str, ctx: dict, barriers: dict) -> list[str]:
-        if e.kind == "static":
-            if len(e.sources) == 1:
-                return [e.targets[0]]
-            key = f"{'+'.join(e.sources)}>{e.targets[0]}"
-            seen = set(barriers.get(key, [])) | {src}
-            if seen >= set(e.sources):
-                barriers.pop(key, None)
-                return [e.targets[0]]
-            barriers[key] = sorted(seen)
-            return []
-        if e.kind == "route":
-            for r in e.routes:
-                if r.when is None or check(r.when, ctx):
-                    return list(r.targets)
-            return []
-        value = get_path(ctx, e.goto)                      # goto
-        names = [str(v) for v in (value if isinstance(value, list) else [value]) if v not in (None, "")]
-        bad = [n for n in names if n != END and n not in e.allowed]
-        if bad:
-            raise YgrError(f"goto from '{src}': {', '.join(bad)} is not allowed (allowed: {', '.join(e.allowed)})")
-        return names or [END]
-
-    def _set_tasks(self, ck: dict, tasks: list[_Task]) -> None:
-        ck["tasks"] = [asdict(t) for t in tasks]
-        ck["next"] = list(dict.fromkeys(t.node for t in tasks))
-
-    # ------------------------------------------------------------ state
-    def _apply(self, state: dict, writes: list, tasks: list[_Task] | None = None) -> dict:
-        state = dict(state)
-        mapped = {t.node for t in tasks or [] if t.alias}
-        collected: dict[str, list] = {}
-        for key, value in writes:
-            if key in self.g.channels:
-                state[key] = self.reducers[key](state.get(key), value)
-            elif key in mapped:
-                collected.setdefault(key, []).append(value)
-            else:
-                state[key] = value
-        state.update(collected)
-        return state
-
-    def _ctx(self, ck: dict, state: dict | None = None, task: _Task | None = None) -> dict:
-        now = datetime.now(timezone.utc)
-        ctx = {**(ck["state"] if state is None else state),
-               "thread": {"id": ck["thread"], "step": ck["step"]},
-               "now": {"iso": now.isoformat(timespec="seconds"), "date": now.date().isoformat(),
-                       "epoch": int(now.timestamp())}}
-        if task and task.alias:
-            ctx[task.alias] = task.item
-        return ctx
-
-    def _load(self, thread_id: str, checkpoint_id: str | None = None) -> dict:
-        ck = self.cp.get(self.g.name, thread_id, checkpoint_id)
-        if ck is None:
+        snap = self.app.get_state(self._config(thread_id, checkpoint_id))
+        if snap.created_at is None:
             what = f"checkpoint {checkpoint_id} of thread" if checkpoint_id else "thread"
             raise YgrError(f"graph '{self.g.name}' has no {what} '{thread_id}'")
-        return ck
+        return self._as_run(snap)
 
-    @staticmethod
-    def _fork(ck: dict) -> dict:
-        ck = json.loads(json.dumps(ck, default=str))
-        ck.update(source="fork", status="running", error=None)
-        return ck
+    def history(self, thread_id: str) -> list[dict]:
+        """Every checkpoint of the thread, newest first."""
+        out = []
+        for snap in self.app.get_state_history(self._config(thread_id)):
+            run, parent = self._as_run(snap), snap.parent_config
+            out.append({"id": run.checkpoint_id, "step": snap.metadata.get("step"), "status": run.status,
+                        "source": snap.metadata.get("source"), "next": run.next, "state": run.state,
+                        "parent": parent["configurable"]["checkpoint_id"] if parent else None, "ts": snap.created_at})
+        return out
 
-    def _save(self, ck: dict) -> dict:
-        ck["parent"] = ck.get("id", ck.get("parent"))         # lineage: the checkpoint this one follows
-        saved = self.cp.put(self.g.name, ck["thread"], ck)
-        self._event("checkpoint", checkpoint=saved["id"], status=saved["status"], next=saved["next"])
-        return saved
+    # ------------------------------------------------------------ running
+    def _limits(self) -> dict:
+        return {"recursion_limit": self.g.recursion_limit, "max_concurrency": self.g.max_concurrency}
 
-    def _as_run(self, ck: dict) -> Run:
-        return Run(graph=self.g.name, thread_id=ck["thread"], status=ck["status"], state=ck["state"],
-                   checkpoint_id=ck["id"], next=list(ck["next"]),
-                   interrupts=[Interrupt(**i) for i in ck.get("interrupts") or []], path=list(ck["path"]),
-                   usage=Usage(**ck["usage"]) if ck.get("usage") else Usage(), error=ck.get("error"),
-                   dry_run=bool(ck.get("dry_run")))
+    def _config(self, thread_id: str, checkpoint_id: str | None = None) -> RunnableConfig:
+        where = {"thread_id": thread_id, "checkpoint_ns": ""}
+        if checkpoint_id:
+            where["checkpoint_id"] = checkpoint_id
+        return {"configurable": where, **self._limits()}
+
+    def _start(self, input: dict, dry_run: bool) -> dict:
+        """The first write of a new thread: defaults, with the input reduced into them."""
+        state = {c.name: json.loads(json.dumps(c.default)) if isinstance(c.default, (dict, list)) else c.default
+                 for c in self.g.channels.values()}
+        for k, v in input.items():
+            if k not in self.g.channels:
+                raise YgrError(f"graph '{self.g.name}': input '{k}' is not a state channel")
+            state[k] = self.reducers[k](state[k], v)
+        return {**state, DRY_RUN: dry_run}
+
+    def _drive(self, input: Any, config: RunnableConfig) -> Run:
+        thread, error = config["configurable"]["thread_id"], None
+        try:
+            for mode, data in self.app.stream(input, config, stream_mode=["values", "checkpoints"], durability="sync"):
+                if not self._emit_fn:
+                    continue
+                if mode == "values":
+                    if "__interrupt__" not in data:
+                        self._event("values", state=self._state(data))
+                else:
+                    step, upcoming = data["metadata"].get("step"), list(data["next"])
+                    self._event("checkpoint", checkpoint=data["config"]["configurable"]["checkpoint_id"],
+                                step=step, next=upcoming)
+                    if upcoming and upcoming != [lg.START]:
+                        self._event("superstep", step=step + 1, tasks=upcoming)
+        except GraphRecursionError:
+            error = (f"recursion limit {self.g.recursion_limit} reached without finishing "
+                     f"(raise 'recursion_limit' if the graph loops on purpose)")
+        except Exception as e:  # noqa: BLE001 - the thread keeps its checkpoint; resume retries
+            error = _message(e)
+        run = self._as_run(self.app.get_state(self._config(thread)), error)
+        if run.status == "failed":
+            log.error("[%s] thread %s failed: %s", self.g.name, thread, run.error)
+        elif run.status == "interrupted":
+            log.info("[%s] thread %s: interrupted at %s", self.g.name, thread, ", ".join(i.node for i in run.interrupts))
+            self._event("interrupt", interrupts=[asdict(i) for i in run.interrupts])
+        else:
+            log.info("[%s] thread %s: completed", self.g.name, thread)
+        self._event("end", status=run.status, error=run.error)
+        return run
+
+    def _as_run(self, snap, error: str | None = None) -> Run:
+        values = snap.values or {}
+        waiting = [t for t in snap.tasks if t.result is None and t.name != lg.START]
+        interrupts = [Interrupt(i.id, t.name, i.value, i.response_schema) for t in waiting for i in t.interrupts]
+        errors = [_saved_error(t.error) for t in waiting if t.error is not None]
+        upcoming = list(dict.fromkeys(t.name for t in waiting))
+        if error or errors:
+            status = "failed"
+        elif upcoming:
+            status = "interrupted"                     # a question, or interrupt_before / interrupt_after
+            interrupts = interrupts or [Interrupt("", n, {"before": n}) for n in upcoming]
+        else:
+            status = "completed"
+        where = snap.config["configurable"]
+        return Run(graph=self.g.name, thread_id=where["thread_id"], status=status, state=self._state(values),
+                   checkpoint_id=where.get("checkpoint_id"), next=upcoming, interrupts=interrupts,
+                   path=list(values.get(PATH) or []), usage=Usage(**(values.get(USAGE) or {})),
+                   error=error or (errors[0] if errors else None), dry_run=bool(values.get(DRY_RUN)))
+
+    # ------------------------------------------------------------ state
+    def _state(self, values: dict) -> dict:
+        """The state as YAML names see it: channels, and node results under the node's name."""
+        out = {c: values[c] for c in self.g.channels if c in values}
+        out.update({n: values[_result(n)]["value"] for n in self.g.nodes if values.get(_result(n))})
+        return out
+
+    def _ctx(self, values: dict, config: RunnableConfig) -> dict:
+        now = datetime.now(timezone.utc)
+        ctx = {**self._state(values),
+               "thread": {"id": config["configurable"]["thread_id"], "step": _step(config)},
+               "now": {"iso": now.isoformat(timespec="seconds"), "date": now.date().isoformat(),
+                       "epoch": int(now.timestamp())}}
+        if each := values.get(EACH):
+            ctx[each["as"]] = each["item"]
+        return ctx
 
     def _event(self, kind: str, **data) -> None:
         if self._emit_fn:
@@ -574,24 +391,41 @@ class Executor:
 
 
 # ---------------------------------------------------------------- helpers
-def _copy(v: Any) -> Any:
-    return json.loads(json.dumps(v)) if isinstance(v, (dict, list)) else v
+def _name(node: str) -> str:
+    return {START: lg.START, END: lg.END}.get(node, node)
 
 
-def _view(ctx: dict) -> dict:
-    """What a function node receives: a copy of the state, plus thread/now/item."""
-    return json.loads(json.dumps(ctx, default=str))
+def _result(node: str) -> str:
+    """The state key of a node's result (LangGraph does not allow a key named like a node)."""
+    return f"result:{node}"
 
 
-def _cache_input(node: Node, ctx: dict) -> Any:
-    if isinstance(node, AgentNode):
-        return {"input": render(node.input, ctx), "model": node.model}
-    if isinstance(node, ToolNode):
-        return render(node.args, ctx)
-    if isinstance(node, GraphNode):
-        return render(node.input, ctx)
-    return {k: v for k, v in ctx.items() if k not in ("now", "thread")}
+def _gather(current: Any, new: dict) -> dict:
+    """Reducer of node results: the newest wins, except that the tasks of one ``each`` step collect."""
+    if "step" in new and current and current.get("step") == new["step"]:
+        return {"step": new["step"], "value": current["value"] + new["value"]}
+    return new
 
 
-def _as_text(value: Any) -> str:
-    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2, default=str)
+def _add_usage(current: Any, new: dict) -> dict:
+    return (Usage(**(current or {})) + Usage(**new)).to_dict()
+
+
+def _step(config: RunnableConfig) -> int:
+    return config["metadata"].get("langgraph_step", 0)
+
+
+def _message(e: BaseException) -> str:
+    return str(e) if isinstance(e, YgrError) else f"{type(e).__name__}: {e}"
+
+
+def _saved_error(error: Any) -> str:
+    """A checkpointed error may come back as its repr."""
+    m = re.fullmatch(r"YgrError\((['\"])(.*)\1\)", str(error), re.S)
+    return m.group(2) if m else str(error)
+
+
+def _check_answer(node: str, value: Any, schema: dict | None) -> None:
+    problems = validate(value, schema) if schema else None
+    if problems:
+        raise YgrError(f"resume value for '{node}' is invalid: {problems[:5]}")

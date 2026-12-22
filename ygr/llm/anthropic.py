@@ -1,7 +1,8 @@
 """Anthropic Messages API over HTTPS (no SDK dependency).
 
 Config: ``id`` (model, required), ``api_key`` (required), ``base_url``
-(default https://api.anthropic.com), ``api_version`` (default 2023-06-01), ``max_tokens``, ``temperature``.
+(default https://api.anthropic.com), ``api_version`` (default 2023-06-01), ``max_tokens``, ``temperature``,
+``prompt_cache`` (5m | 1h).
 """
 from __future__ import annotations
 
@@ -47,7 +48,8 @@ class AnthropicLLM(LLM):
         body: dict[str, Any] = {
             "model": self.model,
             "max_tokens": self.max_tokens,
-            "system": system,
+            "system": [{"type": "text", "text": system,
+                        "cache_control": {"type": "ephemeral", "ttl": self.prompt_cache}}] if self.prompt_cache else system,
             "messages": [{"role": m.role, "content": self._content(m)} for m in messages],
         }
         if "temperature" in self.config:
@@ -71,7 +73,8 @@ class AnthropicLLM(LLM):
         return Response(
             message=Message("assistant", blocks, native=raw, provider=self.provider),
             stop=_STOP.get(stop or "", StopReason.END),
-            usage=Usage(usage.get("input_tokens", 0), usage.get("output_tokens", 0)),
+            usage=Usage(usage.get("input_tokens", 0), usage.get("output_tokens", 0),
+                        usage.get("cache_read_input_tokens") or 0, usage.get("cache_creation_input_tokens") or 0),
         )
 
     def _complete(self, system: str, messages: list[Message], tools: list[ToolSpec]) -> Response:

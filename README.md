@@ -1,13 +1,11 @@
 # yaml-graph-runtime (`ygr`)
 
-**Write AI workflows in YAML instead of code.**
+**A graph is steps and arrows in `graph.yaml`, and the thinking in plain words in `rules.md`.**
 
-You describe the steps in a YAML file: what runs, in what order, and what happens next.
-`ygr` runs them. Some steps call an LLM, some call a database or an API, some wait for a person
-to say "yes".
-
-It works the same way as [LangGraph](https://github.com/langchain-ai/langgraph), but you write
-YAML, not Python.
+The engine is [LangGraph](https://github.com/langchain-ai/langgraph). It is fixed, and it only knows
+steps (**nodes**), arrows (**edges**) and **skills**. What a graph is for, when to act and what to
+write are in the graph's `rules.md`; looking up the weather or sending to Slack is a skill. You don't
+need to know LangGraph, and a new graph needs no Python.
 
 ## Try it in one minute
 
@@ -20,50 +18,112 @@ pip install -e .
 ygr run rain-alert --mock graphs/rain-alert/mock.yaml
 ```
 
-## The idea in one picture
+With a real model (Bedrock, using your AWS profile and a model id you have access to):
 
-A workflow is a **graph**: boxes (**nodes**) connected by arrows (**edges**).
+```bash
+pip install -e ".[aws]"
+```
+```bash
+YGR_MODEL_FAST=MODEL_ID ygr run rain-alert --input city=London
+```
 
+## Add a graph
+
+Make a folder with two files. This is `graphs/rain-alert`:
+
+`rules.md`: how to judge, in plain words, in any language.
+
+```markdown
+You help people decide whether to carry an umbrella tomorrow.
+
+- Rain is expected when tomorrow's precipitation probability is 50% or more,
+  or the expected precipitation is 1 mm or more.
+- Write one friendly sentence in English.
 ```
-START → fetch → write → decide ──(rain)──→ remind → END
-                           └──(no rain)───────────→ END
-```
+
+`graph.yaml`: what to look at and what to do next.
 
 ```yaml
+params:
+  city: Seoul
+
 nodes:
-  fetch:  {type: tool,   tool: weather.py:forecast}      # call a Python function
-  write:  {type: agent,  model: fast, input: "${fetch}"} # ask the LLM
-  decide: {type: judge,  of: write}                      # a rule decides, not the LLM
-  remind: {type: notify, of: decide, to: [slack]}        # send a message
+  forecast: {skill: weather, input: {city: "${city}"}}
+  judge:    {rules: rules.md}
+  remind:   {skill: log}
 
 edges:
-  - [START, fetch]
-  - [fetch, write]
-  - [write, decide]
-  - from: decide
-    route:
-      - {when: {path: decide.passed, eq: true}, to: remind}
-      - {to: END}
-  - [remind, END]
+  - [forecast, judge]
+  - {from: judge, to: remind, when: rain is expected tomorrow}
 ```
 
-That's the whole idea. The rest of this page explains each part.
+Check it with `ygr validate`, then try it with `ygr run rain-alert --dry-run`.
+
+**Nodes**, by what they do:
+
+| write | does |
+|---|---|
+| `clickhouse: SELECT ...` | runs a query (any server in `mcp/` with a `query:` line works the same way) |
+| `rules: rules.md` | asks the LLM. It is given the results of the nodes before it. Also `model:`, `tools:`, `skills:` |
+| `skill: slack` | does anything else: runs a skill's code with the text of the node before it, or with an `input:` (a text or named values) |
+
+`for_each: file.yaml` runs a node once per item of a list, as `${item}`. `retry:` and `cache:` work on
+every node. `params:` at the top gives values to use as `${name}`.
+
+**Edges**:
+
+| write | means |
+|---|---|
+| `[a, b]` | after `a`, run `b` |
+| `[[a, b], c]` | run `c` after both |
+| `{from: a, to: b, when: <in words>}` | the LLM in `a` decides by its rules whether to go on to `b` |
+| `once: 30m` | go this way at most once in 30 minutes for the same thing |
+
+Examples: `graphs/rain-alert` (look, judge, tell) and `graphs/announce` (write, wait for a person, publish).
+
+## Skills
+
+A skill is a folder in `skills/`: instructions for the LLM, and code if it does something.
+
+| skill | what it holds |
+|---|---|
+| `skills/weather/` | `SKILL.md`; `forecast.py`: looks up tomorrow's forecast for a city |
+| `skills/log/` | `SKILL.md`: how to write; `write.py`: writes the message to the log |
+| `skills/slack/` | `SKILL.md`: settings and Slack formatting; `send.py`: posts the message |
+
+The LLM before a skill node reads that skill's instructions too. To send somewhere else, or to do
+something else (open a ticket, call an API), add a folder and lead an edge to it:
+
+```
+skills/mail/SKILL.md     ---
+                         run: send.py:send
+                         config: {to: "${env.MAIL_TO}"}
+                         ---
+                         Plain text only.          ← given to the LLM
+skills/mail/send.py      def send(config, text): ...
+```
+
+A skill that sends or changes something puts `dry_run: ${dry_run}` in its config and does nothing when it is true.
+
+# More
+
+You only need this part for loops, a person's approval, several agents and the like.
 
 ## Nodes: the steps
 
+Usually the type is clear from what you write. It can also be given as `type:`.
+
 | type | what it does |
 |---|---|
-| `agent` | Asks an LLM. The LLM can use tools you allow. |
-| `tool` | Calls one tool directly (a SQL query, an API). No LLM. |
-| `function` | Runs your Python function. |
-| `judge` | Checks a result with a fixed rule: "is this worth sending?" Can also skip repeats. |
-| `notify` | Sends a message (log, Slack, or your own). |
+| `agent` | Asks an LLM (`rules:`). The LLM can use the `tools:` you allow. |
+| `tool` | Calls one MCP tool directly (a SQL query). No LLM. |
+| `skill` | Runs a skill's code. |
 | `approve` | Stops and waits for a person to say yes or no. |
 | `interrupt` | Stops and waits for a person to answer anything. |
 | `graph` | Runs another graph as one step. |
 
-Every node saves its result under its own name, so later nodes can use it: `${fetch}`,
-`${write.output}`.
+Every node saves its result under its own name, so later nodes can use it: `${forecast}`,
+`${judge.text}`.
 
 ## Edges: the order
 
@@ -76,7 +136,8 @@ Every node saves its result under its own name, so later nodes can use it: `${fe
 | `each:` | run a step once **per item** in a list, all at the same time |
 | `goto:` | go to the step named in the data (the LLM can choose) |
 
-`START` and `END` are the beginning and the end. An edge can point back to an earlier step to
+`START` and `END` are the beginning and the end. You can leave them out: a node nothing leads to starts
+the graph, and a node that leads nowhere ends it. An edge can point back to an earlier step to
 make a loop, for example "rewrite until approved".
 
 ## State: the shared data
@@ -97,7 +158,14 @@ state:
   total: add               # a number: every write is added up
 ```
 
-Other options: `merge` (dicts), `messages` (chat history), or your own Python function.
+Other options: `merge` (dicts) and `messages` (chat history).
+
+A field can also start from a file in the graph folder (YAML/JSON parsed, anything else as text):
+
+```yaml
+state:
+  places: {file: places.yaml}     # e.g. a list to fan out over: {from: START, each: places.cities, ...}
+```
 
 ## Pausing for a person
 
@@ -105,11 +173,14 @@ An `approve` step stops the run and saves it. Later, maybe days later and from a
 someone answers and the run continues from where it stopped:
 
 ```bash
-ygr run announce                  # stops at "review", prints a thread id
+ygr run announce --mock graphs/announce/mock.yaml                  # stops at "review", prints a thread id
 ```
 ```bash
-ygr approve announce THREAD_ID    # continues and publishes
+ygr approve announce THREAD_ID --mock graphs/announce/mock.yaml    # continues and publishes
 ```
+
+To tell someone that a run is waiting, put a skill node before the `approve` node.
+`graphs/remediate.yaml.example` shows a bigger example: a supervisor, a loop and a pause before a fix.
 
 ## Threads: runs that remember
 
@@ -134,8 +205,8 @@ store: ${env.YGR_STORE|file}     # stores/file.yaml on your machine, YGR_STORE=s
 
 ```yaml
 search:
-  type: tool
-  tool: api.search
+  skill: weather
+  input: {city: London}
   retry: 3          # try again if it fails
   cache: 6h         # reuse the answer for 6 hours
   update:           # also write to the shared state
@@ -153,8 +224,9 @@ runs.
   models:
     fast: {provider: bedrock, id: "${env.MODEL_ID}"}
   ```
-- **Tools:** any Python function (its docstring becomes the description), or any
-  [MCP](https://modelcontextprotocol.io) server.
+  `prompt_cache: 1h` keeps the rules and tables in the provider's cache between runs, which makes that
+  part of the input much cheaper. Use it for graphs that run at least once an hour (or `5m`).
+- **Tools:** any [MCP](https://modelcontextprotocol.io) server.
 - **Safety:** an agent can only use the tools listed on its node. An MCP server only exposes
   the tools in its `allow:` list. Secrets always come from environment variables (`${env.X}`).
 
@@ -162,12 +234,11 @@ runs.
 
 ```
 ygr.yaml          LLM names, and where everything else lives
-graphs/<name>/    one folder per graph: graph.yaml, its rules, tools, mock script and tests
+graphs/<name>/    one folder per graph: graph.yaml and rules.md (optional: tables, mock script, tests)
 mcp/              MCP servers (one file each)
-notify/           message channels (one file each)
+skills/           what a graph can do, such as weather and slack (one folder each)
 stores/           storage options, one file each (file, s3, ...); ygr.yaml picks one
-tools/  judges/   optional, shared by several graphs
-ygr/              the engine (no business logic)
+ygr/              the engine: nodes, edges and skills on LangGraph, no business logic
 ```
 
 Add a graph = add a folder. Remove a graph = delete its folder.
@@ -179,7 +250,7 @@ ygr validate                           check every file (no LLM call)
 ygr draw GRAPH                         print the graph as a Mermaid diagram
 ygr run GRAPH [--input k=v]            run it
     --mock FILE                        use scripted LLM answers
-    --dry-run                          run, but don't send messages
+    --dry-run                          run, but send nothing (each skill decides what to leave out)
     --stream updates|messages          show progress / LLM text as it comes
 ygr approve|reject GRAPH THREAD        answer a paused run
 ygr resume GRAPH THREAD --value JSON   answer an interrupt, or retry a failed run
@@ -206,7 +277,11 @@ On Lambda, set the handler to `ygr.aws_lambda.handler` and `YGR_STORE=s3` (the d
 {"graph": "rain-alert", "input": {"city": "London"}}
 ```
 
+A failed run ends the Lambda with an error, so it shows in the function's error count.
+
 ## If you know LangGraph
+
+Each graph becomes a LangGraph `StateGraph`, and LangGraph runs it.
 
 | LangGraph | ygr |
 |---|---|

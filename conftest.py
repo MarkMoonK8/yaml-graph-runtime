@@ -11,7 +11,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parent
-SHARED = ("ygr.yaml", "mcp", "tools", "notify", "stores", "judges")
+SHARED = ("ygr.yaml", "mcp", "skills", "stores")
 
 
 def edit_yaml(path: Path, fn):
@@ -43,21 +43,10 @@ def copy_project(tmp_path):
 FILES = {
     "ygr.yaml": "models:\n  fast: {provider: mock, script: mock.yaml}\n",
     "mcp/db.yaml": {"command": sys.executable, "args": [str(ROOT / "tests" / "fake_mcp.py")], "allow": ["query", "list_tables"]},
-    "tools/text.py": 'def word_count(text: str) -> int:\n    """Count words."""\n    return len(text.split())\n\n\n'
-                     'def _private():\n    return 0\n',
-    "notify/log.yaml": "type: log\n",
-    "notify/slack.yaml": {"token": "${env.SLACK_BOT_TOKEN}", "channel": "${env.SLACK_CHANNEL}"},
+    "skills/log/SKILL.md": "---\ndescription: Writes the text to the log.\nrun: send.py:send\nconfig: {dry_run: '${dry_run}'}\n---\nOne line of plain text.\n",
+    "skills/log/send.py": "def send(config, text):\n    if config['dry_run']:\n        return {'skipped': 'dry-run', 'text': text}\n    return {'ok': True, 'text': text}\n",
+    "skills/style/SKILL.md": "---\ndescription: How to write.\n---\nOnly what is urgent.\n",
     "stores/local.yaml": "type: file\npath: .ygr/store.json\n",
-    "judges/verdict.yaml": {
-        "instructions": "Report anything unusual.",
-        "schema": {"type": "object", "required": ["alert", "items", "text"],
-                   "properties": {"alert": {"type": "boolean"}, "text": {"type": "string"},
-                                  "items": {"type": "array", "items": {"type": "object", "required": ["id"],
-                                                                       "properties": {"id": {"type": "string"}}}}}},
-        "pass": {"path": "alert", "eq": True},
-        "cooldown": {"key": "items[*].id", "ttl": "1h"},
-        "message": "${output.text}",
-    },
     "graphs/watch/rules.md": "You watch event counts and report unusual ones.\n",
     "graphs/watch/graph.yaml": {
         "state": {"window": {"default": 10}},
@@ -65,15 +54,13 @@ FILES = {
             "load": {"type": "tool", "tool": "db.query", "args": {"sql": "SELECT load ${window}"}},
             "recent": {"type": "tool", "tool": "db.query", "args": {"sql": "SELECT recent ${window}"}},
             "analyze": {"type": "agent", "model": "fast", "tools": ["db.query"], "max_turns": 4,
-                        "rules": ["rules.md", "Be brief."], "output": "verdict",
+                        "rules": ["rules.md", "Be brief."], "skills": ["style"],
                         "input": "Window ${window}.\nLoad: ${load}\nRecent: ${recent}"},
-            "check": {"type": "judge", "of": "analyze", "cooldown": "30m"},
-            "send": {"type": "notify", "of": "check", "to": ["log"]},
+            "log": {"type": "skill", "skill": "log"},
         },
-        "edges": [["START", ["load", "recent"]], [["load", "recent"], "analyze"], ["analyze", "check"],
-                  {"from": "check", "route": [{"when": {"path": "check.passed", "eq": True}, "to": "send"},
-                                              {"to": "END"}]},
-                  ["send", "END"]],
+        "edges": [["START", ["load", "recent"]], [["load", "recent"], "analyze"],
+                  {"from": "analyze", "to": "log", "when": "counts look unusual", "once": "30m"},
+                  ["log", "END"]],
     },
 }
 

@@ -1,5 +1,5 @@
 # Example graph. The .example extension keeps it from loading.
-# To use it, copy it to .yaml and replace the models, tools and channels with real ones:
+# To use it, copy it to .yaml and replace the models and tools with real ones:
 #   cp graphs/remediate.yaml.example graphs/remediate.yaml
 #
 # A loop where a supervisor picks the next step (goto), and a person approves before any fix (interrupt).

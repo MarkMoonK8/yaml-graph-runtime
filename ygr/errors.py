@@ -23,7 +23,3 @@ class LLMError(YgrError):
 
 class RetryableLLMError(LLMError):
     """A transient provider failure (throttling, 5xx, timeout). Retried by the base class."""
-
-
-class NotifyError(YgrError):
-    """A notification could not be delivered."""

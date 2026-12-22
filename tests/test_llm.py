@@ -162,6 +162,25 @@ def test_anthropic_stream(monkeypatch):
     assert r.stop is StopReason.TOOL_USE and (r.usage.input_tokens, r.usage.output_tokens) == (7, 3)
 
 
+def test_anthropic_stream_keeps_thinking_for_the_next_turn(monkeypatch):
+    from ygr.llm import anthropic
+    sent = sse(monkeypatch, anthropic, [
+        ("content_block_start", {"index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        ("content_block_delta", {"index": 0, "delta": {"type": "thinking_delta", "thinking": "hm"}}),
+        ("content_block_delta", {"index": 0, "delta": {"type": "signature_delta", "signature": "sig"}}),
+        ("content_block_start", {"index": 1, "content_block": {"type": "tool_use", "id": "t9", "name": "load", "input": {}}}),
+        ("message_delta", {"delta": {"stop_reason": "tool_use"}}),
+    ])
+    chunks = []
+    m = llm.create({"provider": "anthropic", "id": "m", "api_key": "k"}, CTX)
+    r = m.complete("sys", HISTORY, TOOLS, on_text=chunks.append)
+    assert chunks == [] and r.message.text == ""                          # thinking is not shown as text
+    m.complete("sys", HISTORY + [r.message], TOOLS, on_text=chunks.append)
+    assert sent["body"]["messages"][-1]["content"] == [
+        {"type": "thinking", "thinking": "hm", "signature": "sig"},
+        {"type": "tool_use", "id": "t9", "name": "load", "input": {}}]
+
+
 def test_openai_stream(monkeypatch):
     from ygr.llm import openai
     sse(monkeypatch, openai, [
@@ -198,6 +217,32 @@ def test_bedrock_stream(monkeypatch):
     assert chunks == ["ok ", "done"] and r.message.text == "ok done"
     assert r.message.tool_calls[0].input == {"w": 1} and r.stop is StopReason.TOOL_USE and r.usage.total == 11
     assert r.message.native[1] == {"toolUse": {"toolUseId": "u1", "name": "load", "input": {"w": 1}}}
+
+
+def test_bedrock_stream_keeps_thinking_for_the_next_turn(monkeypatch):
+    from ygr.llm import bedrock
+    sent = []
+
+    def delta(i, part):
+        return {"contentBlockDelta": {"contentBlockIndex": i, "delta": {"reasoningContent": part}}}
+
+    class FakeClient:
+        def converse_stream(self, **req):
+            sent.append(req)
+            return {"stream": [delta(0, {"text": "h"}), delta(0, {"text": "m"}), delta(0, {"signature": "sig"}),
+                               delta(1, {"signature": "only"}), delta(2, {"redactedContent": b"x"}),
+                               {"messageStop": {"stopReason": "end_turn"}}]}
+    monkeypatch.setattr(bedrock.BedrockLLM, "__init__", lambda self, c, ctx: (
+        LLM.__init__(self, c, ctx), setattr(self, "model_id", "m"), setattr(self, "client", FakeClient()))[0])
+    chunks = []
+    m = llm.create({"provider": "bedrock", "id": "m"}, CTX)
+    r = m.complete("sys", HISTORY, TOOLS, on_text=chunks.append)
+    assert chunks == [] and r.message.text == ""                          # thinking is not shown as text
+    m.complete("sys", HISTORY + [r.message], TOOLS, on_text=chunks.append)
+    assert sent[1]["messages"][-1]["content"] == [
+        {"reasoningContent": {"reasoningText": {"text": "hm", "signature": "sig"}}},
+        {"reasoningContent": {"reasoningText": {"text": "", "signature": "only"}}},
+        {"reasoningContent": {"redactedContent": b"x"}}]
 
 
 def test_non_streaming_provider_delivers_text_once():

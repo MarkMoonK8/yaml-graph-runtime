@@ -23,13 +23,13 @@ pip install -e .
 ygr run rain-alert --mock graphs/rain-alert/mock.yaml
 ```
 
-With a real model (Bedrock, using your AWS profile and a model id you have access to):
+With a real model, set your own [Claude API key](https://platform.claude.com/) (no key is included):
 
 ```bash
-pip install -e ".[aws]"
+export ANTHROPIC_API_KEY=your-key
 ```
 ```bash
-YGR_MODEL_FAST=MODEL_ID ygr run rain-alert --input city=London
+ygr run rain-alert --input city=London
 ```
 
 ## Add a graph
@@ -223,11 +223,11 @@ runs.
 
 ## LLMs and tools
 
-- **LLMs:** AWS Bedrock, Anthropic, OpenAI, or any OpenAI-compatible server (for example
-  Ollama). Name them once in `ygr.yaml` and use the name in graphs:
+- **LLMs:** Claude (Anthropic API) by default; also AWS Bedrock, OpenAI, or any OpenAI-compatible
+  server (for example Ollama). Name them once in `ygr.yaml` and use the name in graphs:
   ```yaml
   models:
-    fast: {provider: bedrock, id: "${env.MODEL_ID}"}
+    fast: {provider: anthropic, id: claude-haiku-5-5, api_key: "${env.ANTHROPIC_API_KEY}"}
   ```
   `prompt_cache: 1h` keeps the rules and tables in the provider's cache between runs, which makes that
   part of the input much cheaper. Use it for graphs that run at least once an hour (or `5m`).

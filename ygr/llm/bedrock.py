@@ -105,6 +105,15 @@ class BedrockLLM(LLM):
                         on_text(d["text"])
                     elif "toolUse" in d:
                         partial[i] = partial.get(i, "") + d["toolUse"].get("input", "")
+                    elif "reasoningContent" in d:              # the model's thinking: sent back unchanged next turn
+                        part, block = d["reasoningContent"], blocks.setdefault(i, {"reasoningContent": {}})["reasoningContent"]
+                        if "redactedContent" in part:
+                            block["redactedContent"] = block.get("redactedContent", b"") + part["redactedContent"]
+                        else:
+                            thought = block.setdefault("reasoningText", {"text": ""})
+                            for key in ("text", "signature"):
+                                if key in part:
+                                    thought[key] = thought.get(key, "") + part[key]
                 elif "messageStop" in ev:
                     stop = ev["messageStop"].get("stopReason", "")
                 elif "metadata" in ev:

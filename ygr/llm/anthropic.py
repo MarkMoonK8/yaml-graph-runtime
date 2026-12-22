@@ -97,6 +97,9 @@ class AnthropicLLM(LLM):
                 if d.get("type") == "text_delta":
                     blocks[i]["text"] = blocks[i].get("text", "") + d["text"]
                     on_text(d["text"])
+                elif d.get("type") in ("thinking_delta", "signature_delta"):      # sent back unchanged next turn
+                    key = d["type"].removesuffix("_delta")
+                    blocks[i][key] = blocks[i].get(key, "") + d.get(key, "")
                 elif d.get("type") == "input_json_delta":
                     partial[i] = partial.get(i, "") + d.get("partial_json", "")
             elif event == "message_delta":
@@ -106,5 +109,5 @@ class AnthropicLLM(LLM):
                 raise RetryableLLMError(f"anthropic stream error: {data.get('error')}")
         for i, text in partial.items():
             blocks[i]["input"] = json.loads(text) if text.strip() else {}
-        raw = [b for _, b in sorted(blocks.items()) if b.get("type") in ("text", "tool_use")]
+        raw = [b for _, b in sorted(blocks.items()) if b.get("type") in ("text", "tool_use", "thinking", "redacted_thinking")]
         return self._response(raw, stop, usage)

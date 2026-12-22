@@ -10,7 +10,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-aws = ["boto3>=1.43"]          # bedrock provider, dynamodb state (preinstalled on Lambda)
+aws = ["boto3>=1.43"]          # bedrock provider, s3 and dynamodb stores
 mcp = ["mcp>=2.3"]             # MCP client
 dev = ["pytest>=8"]
 

@@ -7,17 +7,17 @@ def test_reject_redraft_approve(copy_project):
     mock = str(proj / "graphs" / "announce" / "mock.yaml")
     run = Runtime(proj).invoke("announce", mock=mock)
     assert run.status == "interrupted" and run.next == ["review"]
-    assert run.interrupts[0].value.startswith("Publish this announcement?")
-    first = run.state["draft"]["output"]["title"]
+    assert run.interrupts[0].value.startswith("Publish this?")
+    first = run.state["draft"]["text"]
 
     run = Runtime(proj).approve("announce", run.thread_id, False, note="Shorter", mock=mock)   # new process
     assert run.status == "interrupted" and run.path == ["draft", "review", "draft"]
     assert "Shorter" in run.state["draft"]["input"]                                          # note reached the model
-    assert run.state["draft"]["output"]["title"] != first
+    second = run.state["draft"]["text"]
+    assert second != first
 
     run = Runtime(proj).approve("announce", run.thread_id, True, mock=mock)
-    assert run.status == "completed" and run.path[-1] == "publish" and run.state["publish"]["ok"]
-    assert [d["title"] for d in run.state["drafts"]] == [first, run.state["draft"]["output"]["title"]]
+    assert run.status == "completed" and run.path[-1] == "publish" and run.state["publish"]["text"] == second
 
 
 def test_history_and_replay(copy_project):

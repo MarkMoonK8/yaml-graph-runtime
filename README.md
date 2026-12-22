@@ -1,11 +1,16 @@
 # yaml-graph-runtime (`ygr`)
 
-**A graph is steps and arrows in `graph.yaml`, and the thinking in plain words in `rules.md`.**
+**LangGraph is the core, but you never write LangGraph code. Everything runs from four kinds of definitions:**
 
-The engine is [LangGraph](https://github.com/langchain-ai/langgraph). It is fixed, and it only knows
-steps (**nodes**), arrows (**edges**) and **skills**. What a graph is for, when to act and what to
-write are in the graph's `rules.md`; looking up the weather or sending to Slack is a skill. You don't
-need to know LangGraph, and a new graph needs no Python.
+| you write | it says | in |
+|---|---|---|
+| `graph.yaml` | **the order**: which step runs, and what comes next | short YAML |
+| `rules.md` | **the thinking**: how to judge, what to write | plain words |
+| `skills/` | **the doing**: look something up, send a message | instructions, and code if needed |
+| `mcp/` | **the connections**: databases and tools the steps may use | a few lines of YAML |
+
+The engine (`ygr/`) turns these into a [LangGraph](https://github.com/langchain-ai/langgraph) graph and
+runs it. It only controls the flow and holds no business logic, so a new graph never changes the engine.
 
 ## Try it in one minute
 
